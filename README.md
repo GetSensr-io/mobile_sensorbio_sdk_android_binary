@@ -36,11 +36,11 @@ dependencyResolutionManagement {
 
 ```kotlin
 dependencies {
-    implementation("com.sensorbio:sensorbio-sdk:5.0.0")
+    implementation("com.sensorbio:sensorbio-sdk:6.0.0")
 }
 ```
 
-(Groovy DSL is equivalent: `maven { url '…' }` + `implementation 'com.sensorbio:sensorbio-sdk:5.0.0'`.)
+(Groovy DSL is equivalent: `maven { url '…' }` + `implementation 'com.sensorbio:sensorbio-sdk:6.0.0'`.)
 
 ## What you get
 
@@ -125,6 +125,37 @@ See [`com/sensorbio/sensorbio-sdk/maven-metadata.xml`](com/sensorbio/sensorbio-s
 `SDK_INTERFACE.md` documents the public surface as of each release.
 
 ## Release notes
+
+### v6.0.0 — December 1, 2026
+
+**Behavior changes that need handling**
+
+- **`createActivitySession` now throws `SB_ManualActivityError` for inputs the
+  server would refuse:** `NonPositiveDuration`, `StartsBeforeEarliest`
+  (carries `earliestEpochMs`) and `StartsInFuture` (more than a minute ahead).
+  Nothing is queued, so these never turn into an upload that can't sync. Catch
+  it, and bound your start-date picker to the new
+  `earliestManualActivityStartMs` so the date cases can't be reached.
+- **`signOut()` discards any recording in flight without submitting it.** A
+  pending `recordActivity` / `recordMeditation` /
+  `awaitActiveRecordingCompletion` resolves as a cancellation.
+
+**New**
+
+- **Active time on workout reports.** `headerMetrics` now always opens with
+  `Session Time` (the wall clock, renamed from `Session`) and `Active Time`
+  (the session less paused spans), then `Calories`. Step-based workouts carry
+  five tiles, so wrap the list rather than assume one row.
+  `SB_MeditationGraph.activeDuration` gives the same figure for meditations.
+- **Analytics:** new `device data key` and `device license fetch failed` events.
+
+**Behavior changes**
+
+- A profile save no longer clears a photo the user has just uploaded.
+- Meditation summaries include sessions that are still uploading.
+- Deleting a workout removes it from the cached timeline right away.
+- Connecting no longer stalls on the sleep-algorithm license fetch: it gives up
+  after 8 seconds and tries again on the next connect.
 
 ### v5.0.0 — November 20, 2026
 
