@@ -36,11 +36,11 @@ dependencyResolutionManagement {
 
 ```kotlin
 dependencies {
-    implementation("com.sensorbio:sensorbio-sdk:6.0.0")
+    implementation("com.sensorbio:sensorbio-sdk:7.0.0")
 }
 ```
 
-(Groovy DSL is equivalent: `maven { url '…' }` + `implementation 'com.sensorbio:sensorbio-sdk:6.0.0'`.)
+(Groovy DSL is equivalent: `maven { url '…' }` + `implementation 'com.sensorbio:sensorbio-sdk:7.0.0'`.)
 
 ## What you get
 
@@ -125,6 +125,40 @@ See [`com/sensorbio/sensorbio-sdk/maven-metadata.xml`](com/sensorbio/sensorbio-s
 `SDK_INTERFACE.md` documents the public surface as of each release.
 
 ## Release notes
+
+### v7.0.0 — December 3, 2026
+
+This release changes how a stored session is restored, so an existing
+integration needs the edit below before it builds against 7.0.0.
+
+**Behavior changes that need handling**
+
+- **`hydrateSession()` is now `suspend` and checks the session with the
+  server.** It returns `SB_HydrateSessionResult`: `SignedIn(session)` or
+  `NeedsRegistration`. Call it from a coroutine on launch and every time the
+  app comes to the foreground. On `NeedsRegistration`, mint fresh credentials
+  and call `registerUser` again, the same thing you do for
+  `reauthenticationRequired`. Replace any launch check of "is `session`
+  non-null?" with this result. Until now a session the server had already
+  rejected still showed as signed in.
+
+**New**
+
+- **`isRecordingNotificationTap(intent)`** tells you when your launcher
+  activity was opened by a tap on the SDK's recording notification. Check it
+  in `onCreate` and `onNewIntent` to send the user to your recording screen,
+  whether or not the app was already running.
+- **Play Data safety guide.** `SDK_INTERFACE.md` § 10 lists what to declare in
+  Google Play's Data safety form for data the SDK collects.
+
+**Behavior changes**
+
+- Numbers out of range no longer crash the SDK. Step totals stop at the
+  largest `Int` value instead of wrapping to negative numbers.
+- Until the org's settings have loaded, firmware checks report no update. They
+  no longer fall back to the SDK's built-in baseline.
+- Workout summaries for every activity now include sessions that are still
+  uploading, not just meditations.
 
 ### v6.0.0 — December 1, 2026
 

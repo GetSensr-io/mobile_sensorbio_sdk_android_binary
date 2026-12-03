@@ -12,12 +12,15 @@ This document describes the **public** customer-facing surface of the SensorBio 
 
 > **Visibility note.** This covers the customer-facing API only. SDK-internal symbols and first-party
 > (`internal`-flavor) API are not part of the published binary and are not documented in the customer
-> copy. SDK `version = "6.0.0"`.
+> copy. SDK `version = "7.0.0"`.
 
 > **Backend guide.** Registration needs one endpoint on your own server, which mints the single-use
 > SDK token your app hands to the SDK. [§6](#6-minting-sdk-tokens--your-backend) is the guide for
 > whoever builds it: the exchange contract, reference implementations, error handling, and key
 > rotation.
+
+> **Google Play Data safety.** [§10](#10-data-safety-google-play) lists the data the SDK sends off the
+> device, so you can declare it in Play Console.
 
 The design rule: **the app integrates with ONLY the `SensorBioSDK` object.** Everything else the host
 needs is either a domain type it receives (`SB_*`) or a **hook** it supplies (§4).
@@ -41,7 +44,7 @@ dependencyResolutionManagement {
 
 // app/build.gradle.kts
 dependencies {
-    implementation("com.sensorbio:sensorbio-sdk:6.0.0")
+    implementation("com.sensorbio:sensorbio-sdk:7.0.0")
 }
 ```
 
@@ -98,6 +101,45 @@ SensorBioSDK.initialize(context)                                             // 
 `initialize` stands up the encrypted `sdk_prefs` store, runs the one-time legacy-prefs migrator (no
 re-login on upgrade), and wires the subsystems. `SensorBioSDK.isInitialized: Boolean` reports whether
 it has run.
+
+### 2.1.1 Keeping the session current — `hydrateSession()` ⚠️ interface change (SB-2974)
+
+Call `hydrateSession()` when your app launches and every time it comes to the foreground. Together
+with `registerUser` (§5.1) it is the whole session integration:
+
+```kotlin
+suspend fun reRegister() {
+    SensorBioSDK.sdkCredentials = myBackend.mintSensorBioToken()   // SB_SDKCredentials
+    SensorBioSDK.registerUser(userId = myUserId)
+}
+
+// On launch and every foreground:
+if (SensorBioSDK.hydrateSession() is SB_HydrateSessionResult.NeedsRegistration) reRegister()
+
+// Once, at startup — a session that dies later, mid-use:
+SensorBioSDK.reauthenticationRequired.collect { reRegister() }
+```
+
+`hydrateSession()` asks the server whether the stored session is still good, using the white-label
+settings fetch as the check, and returns:
+
+| result | meaning |
+| -- | -- |
+| `SB_HydrateSessionResult.SignedIn(session)` | the server has not rejected this session. Online, it accepted the token during this call and the white-label settings were just loaded. Offline, the session is the stored one and the settings are the copy last loaded for this user, if any. |
+| `SB_HydrateSessionResult.NeedsRegistration` | there is no session, or the server said it is dead. The SDK has already dropped the dead credential and `session` is `null`. Register again (§5.1). |
+
+* Offline is `SignedIn`, not a third case: registering needs the network too, so there is nothing
+  different for your app to do. The SDK never drops a session without the server saying so.
+* There is no retry for you to run. The next authenticated call that gets through loads any missing
+  settings, and one that finds the session dead emits `reauthenticationRequired` (§3.2.2).
+* Until the white-label settings have loaded for the signed-in user, the firmware decision
+  (`updateRequired` / `updateSuggested` / `latestFirmwareVersion`) reports no update, rather than
+  falling back to the SDK's built-in firmware baseline.
+* Overlapping calls share one check.
+
+**Migrating:** `hydrateSession()` was a non-suspending `Unit` function that only re-read the stored
+profile. It is now `suspend` and returns `SB_HydrateSessionResult`. Call it from a coroutine, and
+replace any "is `session` non-null?" launch check with its result.
 
 ### 2.2 Static configuration knobs
 
@@ -169,6 +211,11 @@ event streams, recording control, device & BLE control (§3.4), and the flat ser
 > `IllegalFieldValueException` out of `age`, `BMR` and `CFF`. Host code that has to
 > produce a number should substitute `SB_UserProfile.DEFAULT_AGE_YEARS`, which is
 > what the SDK's own internal compute uses and is the same on both platforms.
+>
+> Since SB-3027 a birthday must also be a real calendar date that is not in the
+> future. A stored Feb 30 used to pass and throw out of Joda inside the band-sync
+> step job (a crash loop), and a future year gave a negative age. Either now reads
+> as no birthday: `birthday` and `age` are null, and `age` is never negative.
 
 > **A body metric of zero means "unset", and `BMR` now reports that.** Profile
 > scalars arrive from the server as proto3 floats, where "not set" *is* `0` —
@@ -353,8 +400,10 @@ the paired band included — is not the SDK's to make on your behalf. This match
 surfaces `SB_AuthError.refreshTokenExpired` for the same reason.
 
 **Handle it.** Ignore it and your app stays on an authenticated screen where every call fails and
-the user has no way back. A minimal handler is `signOut()` + `clearPrefsOnLogout()`, then route to
-your own sign-in; see `ExampleApp`'s `AppRoot`.
+the user has no way back. When the server rejected the credential, the SDK has already dropped it
+and `session` is `null` (SB-2974), so the simplest handler is the one `hydrateSession()` uses: mint
+fresh credentials and call `registerUser` again (§2.1.1). If you would rather start over, `signOut()`
++ `clearPrefsOnLogout()` and route to your own sign-in; see `ExampleApp`'s `AppRoot`.
 
 It is a one-shot per episode: a dead session 401s every in-flight call at once, and they collapse
 into a single emission. The next call that gets a response re-arms it.
@@ -509,7 +558,7 @@ A failed download in recovery mode is still `DOWNLOAD_FAILED`: the band wasn't t
 
 | Member | Signature | Notes |
 |---|---|---|
-| `recordDetailedBiometrics` | `suspend (duration, minDuration) -> Unit` | spot-check, **awaits the whole session end-to-end**; auto-finalizes on the countdown or via `finishCurrentRecording()`. The report arrives earlier, on `spotCheckReport` (§3.2). Throws `NoPairedDevice`/`BleStartFailed`/`TooShort`/`BleStopFailed`/`NotEnoughData`/`StillSyncing`; cancel the coroutine to abort |
+| `recordDetailedBiometrics` | `suspend (duration, minDuration) -> Unit` | spot-check, **awaits the whole session end-to-end**; auto-finalizes on the countdown or via `finishCurrentRecording()`. The report arrives earlier, on `spotCheckReport` (§3.2). Throws `NonPositiveDuration` (a `duration` ≤ 0, before the band is touched — SB-3027; it used to crash)/`NoPairedDevice`/`BleStartFailed`/`TooShort`/`BleStopFailed`/`NotEnoughData`/`StillSyncing`; cancel the coroutine to abort |
 | `recordActivity` | `suspend (activityName, minDuration) -> Unit` | activity (count-up). **Awaits the whole session end-to-end** — returns on the successful submit (host then runs its survey), throws `NoPairedDevice`/`BleStartFailed`/`TooShort`/`NotEnoughData` |
 | `recordMeditation` | `suspend (duration, minDuration, sessionName?, sessionNameAlreadyExists, surveyUrl?) -> Unit` | meditation (always a `duration`-sec countdown). **Awaits end-to-end**; same return/throw contract as `recordActivity` |
 | `startCoherence` | `suspend (activityName, settings = SB_CoherenceSettings.DEFAULT, duration = 300, minDuration) -> Unit` | cardiac coherence: an activity recording counting down from `duration` sec, with live coherence readings. **Awaits end-to-end**; same contract as `recordActivity`, plus `AlreadyRecording` (§3.3.1) |
@@ -521,6 +570,7 @@ A failed download in recovery mode is still `DOWNLOAD_FAILED`: the band wasn't t
 | `resumeRecording` | `() -> Unit` | resume a paused recording: record the pause window + restart the device stream. Each paused span is excluded from the session's `active_workout_segments` |
 | `resumeActiveRecording` | `() -> Unit` | resume a recording persisted across a process kill (crash-restore / app launch). Since SB-1745 this is *restore*, not blindly *resume*: if the persisted envelope carries a stop intent (the user had already tapped End before the process died) it re-enters finalize at the persisted stop instant instead of resuming the count-up; if the envelope is older than 24h with no stop intent it is discarded rather than resurrected. Only a genuinely still-running session resumes live |
 | `activeRecording` | `val SB_PersistedRecording?` | crash-restore: a recording persisted across process death. `isCoherence` marks a coherence session (§3.3.1) |
+| `isRecordingNotificationTap` | `(Intent?) -> Boolean` | `true` when the intent is a tap on the SDK's ongoing-recording notification (SB-2946). The tap opens your launcher activity, so on a warm tap it is otherwise indistinguishable from an app-icon tap — check it in your launcher activity (`onCreate` and `onNewIntent`) to route to your recording screen whether or not the app was already running |
 | `activeRecordingState` | `val SB_ActiveRecordingInfo?` | flat snapshot of the live activity/meditation recording the engine is driving (for the live screen) |
 
 **Tick cadence vs. publish cadence (SB-1949).** Activity/meditation run a 200ms timer loop and spot
@@ -897,7 +947,7 @@ Called directly on `SensorBioSDK.<method>(…)`. One-shot reads are `suspend fun
 | Goals | `fetchGoals()`; `updateGoals(steps, calories, sleep)` *(suspend → `SB_UpdateGoalsOutcome`)* |
 | Stats | `fetchDailyStats(startDate, days, includeBiometrics, includeSleep, includeSteps)` |
 | Agreements | `shouldRequestAgreement`, `acceptAgreements(tosVersion, healthDataVersion)`, `acceptCurrentAgreements` *(suspend)* |
-| Account | `updateUserProfile(SB_UserProfileUpdate)`, `changePassword(currentPassword, newPassword)`, `requestPasswordReset`, `checkEmailAvailability`, `validateAccountRequirements(SB_ValidateAccountRequirementsRequest) -> SB_ValidateAccountRequirementsResult`, `refreshUser`, `hydrateSession`, `generateTemporaryAuthToken() -> String?`, `registerApp(deviceId)` |
+| Account | `updateUserProfile(SB_UserProfileUpdate)`, `changePassword(currentPassword, newPassword)`, `requestPasswordReset`, `checkEmailAvailability`, `validateAccountRequirements(SB_ValidateAccountRequirementsRequest) -> SB_ValidateAccountRequirementsResult`, `refreshUser`, `hydrateSession`, `generateTemporaryAuthToken() -> String?`, `registerApp(deviceId)` *(`hydrateSession` is `suspend` and returns `SB_HydrateSessionResult` — see §2.1.1)* |
 | Recording submit | `createActivitySession(activityName, startEpochMs, durationSecs)` *(suspend; manual after-the-fact log. Inputs the server would refuse throw `SB_ManualActivityError` — `StartsBeforeEarliest(earliestEpochMs)`, `StartsInFuture` (more than a minute ahead), `NonPositiveDuration` — and nothing is queued, so they never become a "Couldn't sync" card; SB-2866)*, `earliestManualActivityStartMs: Long` *(the earliest start it accepts: the account's creation time rounded up to the next minute, never earlier than the server's 2001-09-09 floor, which is also the value when the creation time is unknown — bound the start-date picker to it)* |
 | Session | `registerUser(userId, email?, sex?, birthdayYear?, birthdayMonth?, birthdayDay?, heightCm?, weightKg?, imperialUnits, activationCode?) -> SB_RegisterUserOutcome` *(SDK-key register-or-login; org creds come from `sdkCredentials` — see §5.1; this is the SDK's **only** registration path)*, `signOut()`, `persistUser`, `deleteAccount`, `clearSession`, `clearPrefsOnLogout` *(`signOut`/`clearSession` cancel only the SDK's own WorkManager jobs; the host app's WorkManager work is left running; SB-2402)* *(signed-in identity is observable — see §3.1 `session`/`userProfileFlow`)* |
 
@@ -1177,9 +1227,10 @@ when (val outcome = SensorBioSDK.registerUser(userId = userId)) {
 #### When a session ends
 
 If a session dies beyond recovery — refresh token past its 60-day inactivity window, revoked, or the
-SDK Key it was signed under revoked — the SDK signs out and surfaces the failure. Treat it like any
-other sign-out: mint fresh credentials, set `SensorBioSDK.sdkCredentials`, and call `registerUser`
-again with the same `userId`. Because `registerUser` is register-**or**-login on
+SDK Key it was signed under revoked — the SDK drops the dead credential and tells you:
+`hydrateSession()` returns `NeedsRegistration`, or, mid-use, `reauthenticationRequired` emits
+(§2.1.1). It does not sign the user out. Mint fresh credentials, set `SensorBioSDK.sdkCredentials`,
+and call `registerUser` again with the same `userId`. Because `registerUser` is register-**or**-login on
 `client_sdk_user_id`, that returns the same user to the same data.
 
 The SDK deliberately does not do this for you. Rebuilding a session needs a freshly minted
@@ -1361,6 +1412,7 @@ suspend fun getStepsPoints(date: Instant): SB_StepsDataPoints
 
 data class SB_StepsDataPoints(val points: List<SB_StepsDataPoint>) {
     // Computed on the fly from `points`; day totals (non-null, default 0 — a worn-but-idle day is a genuine 0).
+    // The Int totals saturate at Int.MAX_VALUE rather than wrapping negative (SB-3027).
     val totalSteps: Int             // total steps
     val totalDistanceMeters: Float  // total distance, metres
     val totalCalories: Float        // total active (step) calories, kcal
@@ -1946,21 +1998,34 @@ activity catalogue over free text.
 > the flow stays empty. A change reaches the band on the next connect after the app picks the new
 > configuration up, so expect the first detection to follow a reconnect rather than the save.
 
-### 5.11.2 Meditation summary counts sessions still uploading (SB-2832)
+### 5.11.2 Workout summary counts sessions still uploading (SB-2832, SB-2943)
 
-For `workoutName` `"Meditation"`, `fetchWorkoutSummary`'s `DURATION` metric now includes finished
-sessions the server has not ingested yet: the same sessions `localRecordingEntries()` returns.
-Before this, a summary read right after a recording, such as the post-recording report, came back
-one session short and stayed that way until it was read again.
+`fetchWorkoutSummary`'s `DURATION` metric now includes finished sessions of `workoutName` that the
+server has not ingested yet: the same sessions `localRecordingEntries()` returns. This started with
+`"Meditation"` (SB-2832) and now covers every activity, matched by name (case-insensitive). Before
+this, a summary read right after a recording, such as the post-recording report, came back one
+session short. For the first session of an activity in the window it came back **empty**, so the
+report had no "Total Duration" tile at all until it was reopened.
 
 - **`DAY`:** the "Total Duration" value and that day's bar include them.
 - **`WEEK` / `MONTH`:** the affected days' bars and the "Avg. Duration" value include them.
-- **`YEAR`,** and the HR / HRV / respiration / SpO2 metrics, are the server's values unchanged
-  until it catches up.
+- **No duration metric from the server:** one is added, named as the server names it ("Total
+  Duration" for `DAY`, "Avg. Duration" otherwise, unit `"Minutes"`), with zeroed datapoints over the
+  server's window (7 days for `DAY` / `WEEK`, 31 for `MONTH`) plus the local sessions. The rest of the
+  list is the server's.
+- **`YEAR`,** and every other metric (calories, steps, HR, HRV, respiration, SpO2…), are the
+  server's values unchanged until it catches up.
 
-While a local meditation is still in flight, the call also reads the first timeline page and
-reconciles against it, as `reconcileSubmissions` does, so a session the server already has is not
-counted twice. There is nothing to wire.
+A session's duration is its wall-clock length, which is what the server files for it at ingest, so
+the value does not change when the server catches up. `avgValue` is in fractional minutes for both
+the server and the local part, so `avgValue * 60` is the duration in seconds.
+
+When this device recorded a matching session in the last six hours, the call also reads the first
+timeline page and leaves out any session whose server entry already carries a duration, so a
+session the server has counted is not counted twice. A server entry with no duration yet (the
+"Processing" row the timeline shows straight after a recording) does not count: the server lists a
+session minutes before its summary includes it. This read does not reconcile submissions. There is
+nothing to wire.
 
 ### 5.12 Cached timeline first page (SB-1959)
 
@@ -2355,3 +2420,91 @@ See [`ExampleApp/`](https://github.com/GetSensr-io/mobile_sensorbio_sdk_android_
 in the binary repo for a complete reference integration (register → pair → connect → dashboard). It is
 rebuilt against the published artifact as part of every release, so it always compiles against the
 surface documented here.
+
+---
+
+## 10. Data safety (Google Play)
+
+Google Play's **Data safety** form covers data your app collects through the SDKs it includes. Play
+counts data as *collected* when the SDK sends it off the device. That applies whether it goes to your
+servers or to Sensor Bio's. This section lists what the SDK sends, so you can fill in the form. Android
+has no file like Apple's privacy manifest (the iOS SDK ships a `PrivacyInfo.xcprivacy`). This section
+uses the same data categories as that manifest.
+
+Declare the data your own app collects too. This section covers only what the SDK sends.
+
+### 10.1 Where the data goes
+
+The SDK sends user data to Sensor Bio's servers (`grpc.getsensr.io`). Sensor Bio processes it for your
+organization and makes it available to you. Play treats a transfer to *"a 'service provider' that
+processes it on behalf of the developer"* as not shared. So answer **Shared: No** for everything in
+10.2 and 10.3.
+
+There is one exception, the band chip ID (see 10.4). It goes to a server that Sensor Bio doesn't run.
+
+### 10.2 Always collected
+
+You don't call anything to make the SDK send this data. It's what the SDK and the band are for.
+
+| Play data type | What the SDK sends | Collected | Shared | Required or optional | Purposes |
+| --- | --- | --- | --- | --- | --- |
+| **Health and fitness › Health info** | Biometrics the band measures: heart rate, heart rate variability, respiration rate, skin temperature, stress, sleep (stages, timing, scores), recovery and readiness scores, spot-check, meditation and coherence readings, survey answers, and the band's raw sensor data | Yes | No | Required | App functionality, Analytics, Personalization |
+| **Health and fitness › Fitness info** | Activity: steps, calories, workouts and their heart-rate zones, activities the band detects, and goals | Yes | No | Required | App functionality, Analytics, Personalization |
+| **Device or other IDs** | The band's MAC address and device ID. They go with the battery and last-sync uploads each time a band syncs. The band's chip ID is sent when it is set up (10.4). | Yes | No | Required | App functionality |
+
+On the purposes:
+
+- **App functionality** covers making the data available to your organization. Play has no "Other"
+  purpose, and your organization is the developer here, so that isn't a separate purpose.
+- **Analytics** and **Personalization** cover the scores, baselines and trends the SDK and Sensor Bio's
+  servers compute from the readings.
+
+### 10.3 Collected only if your app calls it
+
+The SDK sends this data only when your app passes it to one of these calls. Declare a row only if your
+app makes the call. Choose required or optional to match your own app: optional if the user can skip
+the field.
+
+| Play data type | Sent by | Purposes |
+| --- | --- | --- |
+| **Personal info › User IDs** | `registerUser(userId = …)`. The `userId` is your own ID for the user, and every integration calls this. | App functionality, Account management |
+| **Personal info › Email address** | `registerUser(email = …)` | App functionality, Account management |
+| **Personal info › Name** | `updateUserProfile` (`fullName`) | App functionality |
+| **Personal info › Other info** | `registerUser` / `updateUserProfile`: date of birth and sex | App functionality |
+| **Personal info › Address** | `updateUserProfile` (`location`: city / country) | App functionality |
+| **Health and fitness › Health info** | `registerUser` / `updateUserProfile`: height, weight, VO2 max, max heart rate, stride length. This adds to the Health info row in 10.2. | App functionality, Personalization |
+| **Photos and videos › Photos** | `uploadUserPhoto` (profile photo) | App functionality |
+| **Device or other IDs** | `registerApp(pushToken)` (your app's push token) and `updateUserDeviceInfo` (band MAC). This adds to the Device IDs row in 10.2. | App functionality |
+
+Every integration calls `registerUser`, so in practice you always declare **User IDs**.
+
+### 10.4 Encrypted in transit: answer No
+
+The SDK talks to Sensor Bio's servers over gRPC with TLS (port 443). Firmware images download over
+HTTPS. One request is not encrypted:
+
+> **The band chip ID is sent over plain MQTT.** When the SDK sets up a band, it sends the band's chip
+> ID to the band's algorithm-license server to get a license key. That server is run by a vendor, not
+> Sensor Bio, at `47.106.145.145:1883`, and the request uses plain MQTT over TCP without TLS. The
+> request carries only the chip ID. It holds no user ID, account or health data. The vendor uses the
+> chip ID only to issue the key, so under Play's service-provider definition this transfer is not
+> sharing.
+
+Play asks whether *all* the data your app collects is encrypted in transit. With this SDK, the answer
+is **No** for now. Moving this request to TLS is planned. When a release does that, its changelog will
+say so, and from that release on you can answer Yes.
+
+### 10.5 Deleting data
+
+**Users can request deletion: Yes**, if your app offers it. `SensorBioSDK.deleteAccount()` asks Sensor
+Bio's servers to delete the signed-in user's account and its data. It returns `true` once the server
+accepts the request. Then call `clearSession()`, which drops the stored session and the SDK's cached
+data from the device. Play's form
+also asks for a web link where users can request deletion without the app. That page is yours to
+provide.
+
+### 10.6 Health Connect
+
+The SDK doesn't read from or write to Health Connect. It declares no `android.permission.health.*`
+permissions, so it adds nothing to your Health Connect declaration. If your app uses Health Connect
+itself, you declare that separately.
