@@ -12,7 +12,7 @@ This document describes the **public** customer-facing surface of the SensorBio 
 
 > **Visibility note.** This covers the customer-facing API only. SDK-internal symbols and first-party
 > (`internal`-flavor) API are not part of the published binary and are not documented in the customer
-> copy. SDK `version = "7.0.0"`.
+> copy. SDK `version = "7.2.1"`.
 
 > **Backend guide.** Registration needs one endpoint on your own server, which mints the single-use
 > SDK token your app hands to the SDK. [§6](#6-minting-sdk-tokens--your-backend) is the guide for
@@ -44,7 +44,7 @@ dependencyResolutionManagement {
 
 // app/build.gradle.kts
 dependencies {
-    implementation("com.sensorbio:sensorbio-sdk:7.0.0")
+    implementation("com.sensorbio:sensorbio-sdk:7.2.1")
 }
 ```
 
@@ -53,8 +53,8 @@ The single coordinate brings everything: the SDK plus the embedded BLE + edge-al
 `.aar`. **gRPC, protobuf-javalite and Guava are bundled too, relocated under
 `com.sensorbio.sdk.shaded.*`**, so they never collide with your app's own copies (e.g. Firebase
 Firestore's protobuf) and you can use any version of them you like. The remaining open-source
-dependencies (OkHttp, Gson, joda-time, Paho MQTT, DiskLruCache, Room, AndroidX lifecycle/WorkManager,
-coroutines, …) are declared in the POM and resolved automatically from `google()` / `mavenCentral()`.
+dependencies (OkHttp, Gson, joda-time, Paho MQTT, DiskLruCache, Room, SQLCipher
+(`net.zetetic:sqlcipher-android`), AndroidX lifecycle/WorkManager, coroutines, …) are declared in the POM and resolved automatically from `google()` / `mavenCentral()`.
 The bundled libraries and their versions are listed in the binary repo's README and inside the `.aar`
 at `META-INF/com.sensorbio.sdk/THIRD_PARTY_NOTICES.txt`. The SDK ships its own R8/ProGuard rules for
 them; no keep rules are needed in your app.
@@ -193,7 +193,7 @@ event streams, recording control, device & BLE control (§3.4), and the flat ser
 | `lastSyncd` | `StateFlow<Long?>` | wall-clock epoch (ms) of the last completed sync; survives disconnect; null until first |
 | `networkStatus` | `StateFlow<SB_NetworkStatus>` | phone reachability (UNREACHABLE/WIFI/CELLULAR/OTHER) |
 | `haveUnuploadedPackets` | `StateFlow<Boolean>` | synced packets buffered on disk awaiting upload |
-| `inflightSubmissions` | `StateFlow<List<SB_RecordingSubmissionInfo>>` | finished recordings the server hasn't ingested yet (newest first); host pins them atop the timeline as Uploading…/Processing…/Couldn't-sync cards. Reconcile with `reconcileSubmissions(...)` after each timeline fetch. A submit the server rejects (a non-`OK` response code — `INVALID_TIMESTAMPS` / `MISSING_METADATA` / `INVALID_METADATA`) goes straight to `FAILED` with the reason on `lastErrorMessage`, never `UPLOADED`; a rejected spot check also emits `biometricRecordResult` with `error` set (SB-1851) |
+| `inflightSubmissions` | `StateFlow<List<SB_RecordingSubmissionInfo>>` | finished recordings the server hasn't ingested yet (newest first); host pins them atop the timeline as Uploading…/Processing…/Couldn't-sync cards. Reconcile with `reconcileSubmissions(...)` after each timeline fetch. A submit the server rejects (a non-`OK` response code — `INVALID_TIMESTAMPS` / `MISSING_METADATA` / `INVALID_METADATA`) goes straight to `FAILED` with the reason on `lastErrorMessage`, never `UPLOADED`; a rejected spot check also emits `biometricRecordResult` with `error` set (SB-1851). A recording stays `PENDING_UPLOAD` until all of its data has uploaded, offline for hours included. There is no time cap: a row goes `FAILED` only once the server has answered its submit with failures (SB-3105 — see "When a recording submits") |
 | `webAppCookie` | `StateFlow<String?>` | web-dashboard auth cookie from the login response; set on sign-in, cleared on sign-out, persisted |
 | `userProfileFlow` | `StateFlow<SB_UserProfile?>` | reactive signed-in profile; emits on sign-in / profile / photo / goals / globals refresh / sign-out |
 | `userAppSettings` | `StateFlow<SB_UserAppSettings>` | reactive app-settings (units/preferences); never null — holds the defaults until the server globals load (and again after sign-out), manual refresh via `refreshUserAppSettings()` |
@@ -274,7 +274,7 @@ event streams, recording control, device & BLE control (§3.4), and the flat ser
 | `firmwareProgress` | `Float` | raw firmware-flash progress percent (0–100); pairs with the suspend `updateFirmware()` (§3.4) |
 | `firmwareDownloadProgress` | `Float` | 0–100 progress of the image download `updateFirmware()` runs before the flash (0 at start, 100 once the image is on disk); `firmwareProgress` takes over when the flash begins |
 | `syncCompleted` | `SB_SyncResult?` | a device sync drained; non-null on detailed completion, null on short-circuit. Fires once per sync, after the final batch — never between intermediate batches |
-| `biometricRecordResult` | `SB_BiometricRecordResult` | spot-check submit outcome (recording id on success / error on terminal failure) |
+| `biometricRecordResult` | `SB_BiometricRecordResult` | spot-check submit outcome (recording id on success / error on terminal failure). Can arrive hours after the scan when the phone was offline — the submit waits for the scan's data to upload (SB-3105); show the report from `spotCheckReport`, never wait on this |
 | `spotCheckReport` | `SB_SpotCheckDetails` | the spot check's report, built from local data at finalize — **before** the submit and without waiting on it (see below) |
 | `activityReport` | `SB_WorkoutDetail` | a finished activity's report, built from local data at finalize — before the submit and without waiting on it (see below) |
 | `meditationReport` | `SB_MeditationGraph` | a finished meditation's report, built from local data at finalize (see below) |
@@ -462,11 +462,12 @@ and failure times, and the phone clock `device epoch updated` compared the band 
 | `device errored` | once per error type found in a synced chunk's diagnostic packets (at most one per `reason` per chunk) | `reason` — the error: `BLE Error` · `Watchdog Timer Error` · `PPG Error` · `IMU Overflow Error` · `Algorithm NaN in Accel Buffer Error` · `packet_bytes` — that type's error packets as uppercase space-separated hex bytes, packets joined by `", "` (e.g. `87 0B 07 0C 01, 87 0B 07 0C 02`) · `epoch` — band timestamp of the latest packet in the batch, **seconds** |
 | `device data key` | once per data-key diagnostic record (`87 0A 07 3D`) in a synced chunk, in chunk order. A band that fails to make its storage data key logs a record at boot (round 0) and on each retry, every 10 minutes; a record with stage `0` means it recovered | `round` — `0` for the try at boot, `n` for the n-th retry · `stage` — the stage number, `0`–`5` · `stage_name` — `made` (0, key made — recovered) · `kek` (1, key derivation failed) · `entropy` (2, entropy collection failed) · `health` (3, entropy rejected by the health test) · `wrap` (4, key wrap failed) · `store` (5, key could not be stored) · `unknown` (any other stage) · `epoch` — band timestamp of the record, **seconds**. Round 0 is logged at boot, often before the band's clock is set, so it can be only a few seconds |
 | `device sync failed` | the SDK NAKs a sync batch (intermediate or final) | `reason` — always present, see below · `intermediate` — `true` / `false` · `number_of_packets_recorded` — packets the band reported for this sync · `number_of_packets_synced` — packets received so far · `expected_sequence_number`, `received_wrong_sequence_number` — only when `reason = out_of_sequence` |
+| `device sync overlap` | a sync tried to fetch while the previous fetch still held the sync slot. The SDK refuses the second fetch (it would make the band drop the link), so the sync request is dropped; nothing is required from the host app. iOS sends the same event with `sent = true` | `sent` — always `false` on Android · `trigger` — the code path that asked for this fetch, see below · `forced` — `true` if that request was forced · `previous_trigger` — the code path that asked for the fetch holding the slot · `previous_forced` — `true` if that request was forced · `phase` — where the outstanding fetch was: `waiting_for_data` · `receiving_data` · `committing_batch` · `previous_packets_received` — packets the outstanding fetch had delivered so far · `ms_since_previous_fetch` — milliseconds since the outstanding fetch started · `firmware_revision` — the band's firmware (`unknown` if not read yet) |
 | `device license fetch failed` | the configure step tried to fetch a Philips sleep-algorithm license key for a band whose license isn't valid, and failed. Configuration carries on without it — the band records no Philips sleep data, so sleep is scored from motion — and the next connect tries again. At most once per connect | `reason` — see below |
 | `device synced` | after a successful sync drain, throttled: only if more than 5 min have passed since the last emission's anchor. Counters accumulate between emissions and reset after each one; the anchor only advances on a non-intermediate sync. In-memory (not persisted) | `packet_count` — packets synced since the last emission · `number_of_syncs` — syncs since the last emission · `sync_duration` — accumulated seconds, exactly 2 decimals (e.g. `12.34`) |
 | `device removed` | the host removed the paired band through the SDK (`removeDeviceFromPairedDevices`); captured before the teardown | `serial_number` — the removed band's serial (`""` if never read) · `phone_epoch` — time of the removal, **seconds** |
 | `device paired` | once per new pairing through the SDK's pairing flow (`pairingState` → `Paired`) — never on a reconnect of an already-paired band. Sent once the band's serial and firmware version are both known (normally at once, since pairing configures the band; otherwise on the first configuration after it). In-memory: a pair whose report is still waiting when the app is killed is not reported | `serial_number` — band serial · `firmware_version` — as `firmwareVersion` publishes it · `phone_epoch` — when the pairing completed, **seconds** |
-| `device firmware update failed` | an `updateFirmware` call failed — once per call, just before it throws `SB_FirmwareUpdateError` (§3.2.4) | `reason` — see below · `current_version` — band firmware when the update started (`""` if unknown) · `attempted_version` — the version being installed (`latestFirmwareVersion`; `""` when there was none) · `phone_epoch` — time of the failure, **seconds** |
+| `device firmware update failed` | an `updateFirmware` call failed — once per call, just before it throws `SB_FirmwareUpdateError` (§3.2.4) | `reason` — see below · `current_version` — band firmware when the update started (`""` if unknown) · `attempted_version` — the version being installed (`latestFirmwareVersion`; `""` when there was none) · `phase` — `download` if it failed before the flash began (the checks, the version list, the image download), `flash` once flashing had started · `progress` — the last flash progress `firmwareProgress` reported before the failure, as a whole percent `0`–`100` (`0` in the `download` phase; after the SDK's reset-and-retry of an incomplete OTA, the retry's progress) · `elapsed_seconds` — whole seconds from the start of the `updateFirmware` call to the failure, download included · `frame_size` / `frame_delay` — the frame size and inter-frame delay the flash used, the caller's `size`/`delay` or the SDK's adaptive defaults (`""` in the `download` phase) · `phone_epoch` — time of the failure, **seconds** |
 | `device firmware update successful` | an `updateFirmware` call succeeded — once per call. Sent after the band reboots and reconnects, so `new_version` is what the band itself reports; if it isn't back within 5 minutes, sent then with the installed version | `old_version` — band firmware before the update · `new_version` — the version the band reports after its reboot, else the installed version (`""` if the SDK didn't know it) |
 | `sleep recording uploaded to server successful` | the sleep upload RPC returned OK (including when the server flagged the sleep spurious) | `sleep_end_epoch` — sleep end, **milliseconds** |
 | `sleep recording upload failed` | the server permanently rejected a sleep upload, so the SDK dropped the sleep and will not retry it — once per sleep. Transient failures (no internet, timeouts, server errors) send nothing: the sleep stays queued and is retried | `reason` — see below · `sleep_end_epoch` — sleep end, **milliseconds** |
@@ -479,6 +480,25 @@ and failure times, and the phone clock `device epoch updated` compared the band 
 | `store_write_failed` | persisting the batch failed, so it was NAK'd to keep it on the band | both |
 | `store_in_memory` | the SwiftData store fell back to in-memory | iOS only |
 | `unknown` | any other NAK | reserved — Android never NAKs for another cause today |
+
+`device sync overlap` `trigger` / `previous_trigger` values. iOS reports the requesting call site
+(`#fileID:#function:#line`) instead, plus `intermediate_continuation` and `deferred:<trigger>`; see its
+`SDK_INTERFACE.md`.
+
+| Trigger | The sync was asked for by |
+|---|---|
+| `host_sync_request` | the host app's `syncDeviceData` |
+| `recording_pause` | pausing a recording, to drain what the band buffered |
+| `recording_stop` | stopping a recording |
+| `recording_stop_while_paused` | stopping a recording that was paused, to fetch the pause bookend |
+| `spot_check_finalize` | finishing a spot check |
+| `heartbeat_backlog` | a heartbeat reporting enough pending packets |
+| `end_sleep_status` | the band's end-of-sleep status |
+| `background_connect` | connecting while the app is in the background |
+| `final_batch_recheck` | the packet re-count after a sync's final batch |
+| `intermediate_continuation` | the next batch of a sync that has more to send |
+| `nak_resync` | the re-sync after a NAK'd batch |
+| `none` | (`previous_trigger` only) no fetch has claimed the slot yet in this process |
 
 `device license fetch failed` `reason` values (the same on iOS):
 
@@ -508,8 +528,10 @@ and failure times, and the phone clock `device epoch updated` compared the band 
 | `invalid_header_info` | the band rejected the image header |
 | `invalid_packet_length` | the band rejected a packet's length |
 | `insufficient_buffer` | the band ran out of buffer |
-| `unknown_error` | the band reported an unknown error, or sent a response the Bluetooth layer couldn't parse |
-| `status_max` | the band reported the out-of-range "max" status |
+| `insufficient_flash` | the image doesn't fit in the band's update area |
+| `unknown_error` | the band reported an unknown error. Also what it sends when it refuses the finished image at the verify step (not a valid firmware image, or not a known Philips PSP) |
+| `flash_write_error` | the band failed to write the image to flash |
+| `unrecognized_status` | the band sent a status code the Bluetooth layer doesn't know (the raw reply is logged) |
 | `app_cancel` | the transfer was cancelled — on Android this is also what a link lost mid-flash and the transfer's 5 s no-response watchdog report |
 | `app_not_enough_data` | the image file is too short to be a firmware image |
 | `app_missing_objects` | the phone's Bluetooth objects for the transfer were missing |
@@ -527,6 +549,11 @@ Otherwise an SDK-level code:
 | `firmware_not_available` | the server won't provide the version for this band (not published, not allowed by the organization's firmware gate, or no single OTA image) | both |
 | `download_failed` | the image download failed (network, or an expired link) | both |
 | `unknown` | any other error, including a cancelled calling coroutine | both |
+
+`progress` tells the `app_cancel` cases apart (SB-3113): at `0` the flash failed before any firmware
+moved, partway through it lost the link mid-flash, and at or near `100` it most likely dropped on the
+band's completing reboot — which reports as a failure even though the band may come back on the new
+firmware.
 
 **Not emitted (removed in SB-2440):** `recording started` / `recording ended` (the host knows when it
 starts and ends a recording — fire your own), `user consent given` (fire your own when the user
@@ -549,10 +576,12 @@ Related domain signals are separate flows, not analytics events: `syncCompleted`
 | `DOWNLOAD_FAILED` | listing, link or download failed in transit | **true** | try again |
 | `FLASH_FAILED` | the flash failed and the frame-size backoff has a smaller size left | **true** | try again |
 | `RETRIES_EXHAUSTED` | the flash failed at every frame size | false | contact support |
-| `DEVICE_RESET_REQUIRED` | the band holds a partial image from an earlier, interrupted flash and the SDK's own reset-and-retry didn't clear it | false | restart (reset) the band, then update again |
+| `DEVICE_RESET_REQUIRED` | the band (firmware before 2.8.0) tried to resume an earlier, interrupted flash and the SDK's own reset-and-retry didn't clear it. The SDK has sent the reset again | **true** | try again once the band has reconnected |
 | `FACTORY_RESET_REQUIRED` | the band was in recovery mode (firmware `0.x.x`) and the flash failed. Recovery firmware refuses the reset command, so the SDK doesn't send one | false | factory reset the band with its side button, then update again |
 
 A failed download in recovery mode is still `DOWNLOAD_FAILED`: the band wasn't touched, so retrying can work. Cancelling the calling coroutine is never one of these — the `CancellationException` propagates.
+
+The host never resets the band after a failed update; it just retries. On firmware before 2.8.0 a failed flash leaves the band trying to resume the transfer, which can't succeed, so `updateFirmware` sends the band its reset itself before it throws (or on the next connection, if the band dropped). From 2.8.0 a retried update starts from the beginning, so the SDK sends nothing: the reset is a factory reset and would wipe the band's unsynced data. A band in recovery mode refuses the reset command and gets `FACTORY_RESET_REQUIRED` instead.
 
 ### 3.3 Recording control (suspend, on the facade)
 
@@ -573,24 +602,30 @@ A failed download in recovery mode is still `DOWNLOAD_FAILED`: the band wasn't t
 | `isRecordingNotificationTap` | `(Intent?) -> Boolean` | `true` when the intent is a tap on the SDK's ongoing-recording notification (SB-2946). The tap opens your launcher activity, so on a warm tap it is otherwise indistinguishable from an app-icon tap — check it in your launcher activity (`onCreate` and `onNewIntent`) to route to your recording screen whether or not the app was already running |
 | `activeRecordingState` | `val SB_ActiveRecordingInfo?` | flat snapshot of the live activity/meditation recording the engine is driving (for the live screen) |
 
-**Tick cadence vs. publish cadence (SB-1949).** Activity/meditation run a 200ms timer loop and spot
-check its own 250ms one, but on **both** paths `recordingState` is published **only when the whole
-second changes** — at most once per second — and the `elapsedMs` it carries is floored to that whole
-second. Hosts driving a `MM:SS` display or a `targetMs - elapsedMs` countdown see no difference; hosts
-that were relying on sub-second `elapsedMs` resolution will now see whole seconds. Both loops are
-retained at their original cadence because each is also the poll interval for its countdown expiry, so
-auto-stop precision is unchanged. (Publishing raw milliseconds made every emission a distinct value
+**Tick cadence vs. publish cadence (SB-1949, SB-2243).** Activity/meditation and spot check each tick
+once per elapsed second, aligned to the second boundary, and `recordingState` is published **only when
+the whole second changes** — at most once per second — with `elapsedMs` floored to that whole second.
+Hosts driving a `MM:SS` display or a `targetMs - elapsedMs` countdown see no difference; hosts that were
+relying on sub-second `elapsedMs` resolution see whole seconds. Countdown expiry is not tied to this
+tick (see below). (Publishing raw milliseconds made every emission a distinct value
 that no `StateFlow` collector could dedupe: four to five recompositions a second, per collector, for
 the length of a recording. Measured on a Pixel 10 Pro over matched 20-minute screen-on activity
 recordings, coalescing plus the host-side chart and animation fixes was worth ~13% of app CPU and ~12%
 of battery drain.)
 
 **Countdowns end on their target (SB-2243).** For a countdown (`targetMs != null`) the published
-`elapsedMs` never exceeds `targetMs`, and a session that auto-stops on its countdown is stored ending at
-the instant it reached the target, so a 30-minute meditation records exactly 30:00 no matter how late
-the stop tick ran. The SDK holds a partial wakelock while a countdown runs (released on pause and at
-the end, and bounded by a timeout) so the auto-stop and its end cue fire on time with the screen off.
-The `WAKE_LOCK` permission merges in from the SDK manifest; the host doesn't declare it.
+`elapsedMs` never exceeds `targetMs`, and the session is stored ending **no later than its target**
+(start + target + completed pauses) however it ends — the auto-stop, `finishCurrentRecording()` after
+the display reached the target, or a finalize after a process restore. A 30-minute meditation therefore
+records exactly 30:00 even when the phone wakes late or the user taps End on a display sitting at 30:00.
+Ending earlier than the target is unaffected.
+
+The auto-stop (and its end cue) fires on the first wake after the target from any of: a one-shot timer
+to the deadline, each band HR sample (about once a second while the band streams), or the app returning
+to the foreground. The SDK also holds a best-effort partial wakelock while a countdown runs (released on
+pause and at the end, bounded by a timeout). Some OEM battery managers ignore it; the stored duration
+doesn't depend on it, only the timing of the cue. The `WAKE_LOCK` permission merges in from the SDK
+manifest; the host doesn't declare it.
 
 #### 3.3.1 Cardiac coherence (SB-2673) ⚠️ interface change
 
@@ -851,10 +886,10 @@ all-set screen.
 | `connect` | `(id: String) -> Unit` | manual reconnect of the paired device; **not** used for pairing |
 | `disconnect` | `(id: String? = null) -> Unit` | drop the connection (null = current device) |
 | `removeDeviceFromPairedDevices` | `(id: String) -> Unit` | unpair |
-| `reset` | `() -> Unit` | send the connected band its reset command. This is a plain reset, **not** a factory reset; the outcome arrives on `deviceReset` (§3.2) |
+| `reset` | `() -> Unit` | send the connected band its reset command. This is a **factory reset**: the band deletes its storage pointers, every setting and its data key, then reboots, so unsynced data is lost. The outcome arrives on `deviceReset` (§3.2). Don't call it after a failed update: `updateFirmware` sends it itself when the band needs it (§3.2.4) |
 | `userLED` | `suspend (red=…, green=…, blue=…, blink=…, seconds: Int)` | LED control (awaits the BLE write) |
 | `hapticMotor` | `suspend (pulse: Boolean = false, intensity: Int, seconds: Int)` | run the haptic motor (awaits the BLE write). `pulse` = pulse vs. solid (haptic analogue of `blink`); `intensity` is 0..100% |
-| `updateFirmware` / `setFirmwareUpdateDeviceId` | `suspend (delay?, size?)` *(throws `SB_FirmwareUpdateError(code)`)* / `(deviceId: String?)` | update the band to `latestFirmwareVersion`: the SDK downloads the image through the Sensr API (`ListFirmwareVersions` → `GetFirmwareDownloadURL`) and flashes it — the host supplies no image. Download progress on `firmwareDownloadProgress`, flash progress on `firmwareProgress` (§3.2). On failure it throws `SB_FirmwareUpdateError`, whose `code` (`SB_FirmwareUpdateError.Code`) says what the user can do — pick the message from the code; `message` is diagnostic text. `canRetry` is true only for `DOWNLOAD_FAILED` and `FLASH_FAILED`. See §3.2.4 for the codes. Cancelling the calling coroutine is not reported as an `SB_FirmwareUpdateError` (and no failure event is sent): the `CancellationException` propagates unchanged. `delay`/`size` override the adaptive frame defaults. Each call reports `device firmware update failed` or `device firmware update successful` on `analyticsEvents` (§3.2.3). `setFirmwareUpdateDeviceId` is the session-guard seam |
+| `updateFirmware` / `setFirmwareUpdateDeviceId` | `suspend (delay?, size?)` *(throws `SB_FirmwareUpdateError(code)`)* / `(deviceId: String?)` | update the band to `latestFirmwareVersion`: the SDK downloads the image through the Sensr API (`ListFirmwareVersions` → `GetFirmwareDownloadURL`) and flashes it — the host supplies no image. Download progress on `firmwareDownloadProgress`, flash progress on `firmwareProgress` (§3.2). On failure it throws `SB_FirmwareUpdateError`, whose `code` (`SB_FirmwareUpdateError.Code`) says what the user can do — pick the message from the code; `message` is diagnostic text. `canRetry` is true for `DOWNLOAD_FAILED`, `FLASH_FAILED` and `DEVICE_RESET_REQUIRED`; the host never resets the band before retrying. See §3.2.4 for the codes. Cancelling the calling coroutine is not reported as an `SB_FirmwareUpdateError` (and no failure event is sent): the `CancellationException` propagates unchanged. `delay`/`size` override the adaptive frame defaults. Each call reports `device firmware update failed` or `device firmware update successful` on `analyticsEvents` (§3.2.3). `setFirmwareUpdateDeviceId` is the session-guard seam |
 | `updateConnectedDeviceFirmware` | `(packet: SB_FirmwareVersionPacket) -> Unit` | apply a resolved firmware-version packet to the connected device |
 | `migrateDeviceTypeAfterFlash` | `() -> Unit` | call after a flash completes: if the device was an Alter/AlterV2 migrated onto Sensr firmware, rewrite its stored type to the Sensr equivalent + re-register so the forced-update gate stops re-firing on reconnect. No-op for a same-type flash |
 | `setAskForDeviceResponse` | `(enable: Boolean) -> Unit` | device button-tap prompting. **Not needed for pairing** — `beginPairing` runs the LED/haptic confirmation and the button listening itself; reach for this (and `userLED` / `hapticMotor`) only for your own device interactions outside a pair |
@@ -924,7 +959,7 @@ Called directly on `SensorBioSDK.<method>(…)`. One-shot reads are `suspend fun
 | Local-first dashboard | `getDashboardData(date: Instant) -> SB_DashboardData` *(SB-2422 — the same payload as `fetchDashboardData`, assembled on the device: rings from the local sleep / recovery / activity scores, tiles from the `get…Points` reads, plus the skin temperature and stress index tiles `fetchDashboardData` adds (§5.9.1); the respiratory-rate and SpO2 tiles as the server's take them — the day's longest sleep, or the whole day when it has no sleep, with SpO2 falling back to `getSpO2`'s day mean. The resting HR, HRV, respiratory-rate and SpO2 tiles carry `IMPROVEMENT_VS_BASELINE` footers from `getBiometricBaselines` (§5.8.1) when the metric has a baseline; the rest are `VALUE_NOT_SET`. Never throws; a part it can't read is absent. No insights or sleep recommendation.)* |
 | Biometric baselines | `getBiometricBaselines(date: Instant) -> SB_BiometricBaselines` *(the day's resting HR / HRV / respiratory rate / SpO2 against their 30-day baselines, computed on the device — see §5.8.1)* |
 | Continuous stress index | `getStressIndex(date: Instant) -> SB_StressIndexDay?`, `fetchStressIndex(date: Instant) -> SB_StressIndexDay?` *(SB-2229 — on-device and server reads of a day's stress index — see §5.9.1)* |
-| Device data export | `getDevicePackets(handler: suspend (SB_DevicePacketBatch) -> Unit) -> Int` *(SB-2630 — offline mode only: parses the stored raw device packets to CSV on the device and hands them over a page at a time, deleting each page once `handler` returns — see [Device data export](#device-data-export-sb-2630--interface-change))* |
+| Device data export | `getDevicePackets(handler: suspend (SB_DevicePacketBatch) -> Unit) -> Int` *(SB-2630, SB-3162 — online and offline mode: parses the stored raw device packets to CSV on the device and hands them over a page at a time, each page taken once `handler` returns; untaken data is kept 48 h — see [Device data export](#device-data-export-sb-2630--interface-change))* |
 | Local-first HR points | `getHRPoints(date: Instant) -> SB_HRDataPoints` *(local-first read — see §5.2)* |
 | Local-first HRV points | `getHRVPoints(date: Instant) -> SB_HRVDataPoints` *(local-first read — see §5.3)* |
 | Local-first RR points | `getRRPoints(date: Instant) -> SB_RRDataPoints` *(local-first read — see §5.4)* |
@@ -942,6 +977,7 @@ Called directly on `SensorBioSDK.<method>(…)`. One-shot reads are `suspend fun
 | Spot-check | `fetchSpotCheckDetails(recordingId)` *(one-shot suspend read; throws on RPC error)* |
 | Recording meta | `fetchRecordingMetaInfo(type) -> List<SB_RecordingSessionMetaItem>`, `deleteRecordingMeta(id, name, type)` |
 | Insights | `fetchNewInsights`, `submitInsightsFeedback`, `fetchPopulationInsightsMetricList`, `fetchPopulationInsights` |
+| Signal Studio | `fetchSignalStudioNotifications(date: SB_CalendarDate? = null) -> SB_SignalStudioNotificationFeed`, `submitSignalStudioFeedback(eventId, action: SB_SignalStudioFeedbackAction) -> SB_SignalStudioFeedback` *(suspend; network-only; refused in offline mode — see below)* |
 | Meditation | `fetchMeditationGraph(date: Instant, sessionTimestamp)` *(falls back to the locally-built report — §5.11)* |
 | Surveys | `submitBriefSurvey(survey)` *(suspend; returns once the answers are durable — the SDK owns when they go on the wire, see below)* |
 | Goals | `fetchGoals()`; `updateGoals(steps, calories, sleep)` *(suspend → `SB_UpdateGoalsOutcome`)* |
@@ -967,7 +1003,7 @@ Called directly on `SensorBioSDK.<method>(…)`. One-shot reads are `suspend fun
 An organization can turn on **offline mode** in its white-label settings when it does not want Sensor Bio holding its users' data. The SDK picks the setting up on its own, and while it is on:
 
 - **Nothing is uploaded.** Metrics from the band are still decoded and stored exactly as before, pending, but no upload work is enqueued: biometrics, activity, steps, temperature, sleep, recording submissions, surveys, workout edits, algorithm results, battery and last-sync telemetry. Upload jobs that carry a request file are kept on disk and held. When the organization turns offline mode off, the held jobs are re-enqueued and every upload type is flushed, so the backlog uploads.
-- **Raw device data packets are kept on the device instead of uploaded**, for your app to collect as CSV with `getDevicePackets` (see [Device data export](#device-data-export-sb-2630--interface-change) below). Raw sensor logging follows the organization's setting in offline mode too (`rawDataEnabled`). With it off, what is kept is the summary data the band always syncs (steps, events, activity, skin temperature, BBI, PPG results, …); with it on, the raw waveforms (PPG, accelerometer, gyroscope, ECG) are kept alongside it, which multiplies what accumulates until `getDevicePackets` collects it. The band is still acked.
+- **Raw device data packets are not uploaded.** They stay on the device for up to 48 hours, for your app to collect as CSV with `getDevicePackets` — which works the same in both modes (see [Device data export](#device-data-export-sb-2630--interface-change) below); offline mode only stops the upload. Turning offline mode off uploads whatever is still stored. Raw sensor logging follows the organization's setting in offline mode too (`rawDataEnabled`). With it off, what is kept is the summary data the band always syncs (steps, events, activity, skin temperature, BBI, PPG results, …); with it on, the raw waveforms (PPG, accelerometer, gyroscope, ECG) are kept alongside it. The band is still acked.
 - **Server reads fail.** Every `fetch…` method and every `…Updates` flow throws `SB_OfflineModeException`, even when a cached copy exists — except the configuration reads still allowed below (`fetchGoals`), and the dashboard (`fetchDashboardData` / `dashboardUpdates`), which returns the day assembled on the device (`getDashboardData`). The on-device `get…` reads keep working, and never fall back to the server; `getDashboardData` builds the dashboard from them. Writes that go to the server (`addSleepSession`, `updateGoals`, profile updates, …) fail the same way.
 - **Still allowed:** sign-in and sign-up, token refresh, sign-out, account deletion, password change, agreements, the white-label settings fetch itself, reading goals, the enabled-algorithm list, and device linking / locked devices.
 
@@ -977,7 +1013,9 @@ class SB_OfflineModeException : Exception("Unavailable in offline mode")
 
 #### Device data export (SB-2630) ⚠️ interface change
 
-In offline mode the band's raw device data stays on the phone. `getDevicePackets` parses it on the device into CSV — the same rows, byte for byte, that the web device-data download produces — and hands it to your app a page at a time. Where the CSV goes (a file, your own server, another app) is up to you. iOS parity: `getDevicePackets(_:)` (SB-2629).
+The band's raw device data is kept on the phone for up to 48 hours. `getDevicePackets` parses it on the device into CSV — the same rows, byte for byte, that the web device-data download produces — and hands it to your app a page at a time. Where the CSV goes (a file, your own server, another app) is up to you. iOS parity: `getDevicePackets(_:)` (SB-2629, SB-3161).
+
+⚠️ **Behavior change (SB-3162):** `getDevicePackets` used to deliver data only in offline mode. It now works the same in online and offline mode — online, the data is also uploaded, as before — and keeps data you don't take for 48 hours instead of indefinitely. Turning offline mode off no longer ends the streams.
 
 ```kotlin
 suspend fun getDevicePackets(handler: suspend (SB_DevicePacketBatch) -> Unit): Int   // pages delivered
@@ -985,7 +1023,7 @@ suspend fun getDevicePackets(handler: suspend (SB_DevicePacketBatch) -> Unit): I
 data class SB_DevicePacketBatch(
     val serialNumber: String,                       // the band the data came from
     val csv: Map<SB_DeviceDataStream, String>,      // data rows per stream, each ending "\n", no header line
-    val isEndOfStream: Boolean,                     // this band's stream ended (offline mode turned off, or the band was removed)
+    val isEndOfStream: Boolean,                     // this band's stream ended (the band was removed, or a gap: data aged out before you took it)
 )
 
 enum class SB_DeviceDataStream(val streamName: String) {
@@ -1007,16 +1045,17 @@ sensorBio.getDevicePackets { batch ->
 }
 ```
 
-- **Nothing is deleted until your handler returns.** The SDK deletes a page's data only after `handler` returns without throwing. If it throws — or the app is killed mid-page — the call stops (and rethrows your exception), and that page comes back on the next call. Make the handler's write durable (flush and `fd.sync()`) before it returns.
-- **Call it whenever you like.** With nothing stored it returns `0` without calling `handler`. Calls don't overlap: a second call waits for the first to finish.
-- **Pages, not one blob.** Each call delivers everything stored, one page and one band at a time (a page is about 1 MB of raw data, typically 4–14 MB of CSV). `csv` has no header lines, so pages append straight onto one file per stream: write `stream.csvHeader` once, when you create the file. A stream with no rows in a page has no entry.
+- **Nothing is taken until your handler returns.** The SDK counts a page as taken — never to be delivered again — only after `handler` returns without throwing. If it throws — or the app is killed mid-page — the call stops (and rethrows your exception), and that page comes back on the next call. Make the handler's write durable (flush and `fd.sync()`) before it returns.
+- **Call it whenever you like.** With nothing new it returns `0` without calling `handler`. Calls don't overlap: a second call waits for the first to finish.
+- **Pages, not one blob.** Each call delivers everything not yet taken, one page and one band at a time (a page is about 1 MB of raw data, typically 4–14 MB of CSV). `csv` has no header lines, so pages append straight onto one file per stream: write `stream.csvHeader` once, when you create the file. A stream with no rows in a page has no entry.
 - **The rows.** The first column of every stream is `ts(ns)`, nanoseconds since the Unix epoch. Rows of a stream arrive in the order the band recorded them, which is almost always — but not strictly — time order; sort on `ts(ns)` if you need it. Different streams are not in step with each other. `PPG` always carries all five channel columns (an absent channel is an empty field).
 - **The newest samples arrive with the next sync.** Each sensor's last second or two of samples is held until the band's next sync, when its timing becomes known. Nothing is lost; it is in a later page.
-- **Storage is yours to manage.** Data is kept only until it is delivered, but in offline mode it accumulates until you call. A day of continuous high-rate sensor capture can be tens of MB of raw data (hundreds of MB of CSV), so call it regularly — after each sync (`syncCompleted`), say.
-- **Outside offline mode** the data is uploaded instead, and the call returns `0`. The one exception is the first call after offline mode is turned off: it delivers each band's final page, with `isEndOfStream == true`. Whatever was not yet delivered when offline mode turned off is uploaded.
-- **Sign-out** deletes undelivered data with every other on-device record.
+- **Both modes; offline mode only decides uploading.** Online, each row is uploaded as before and also stays available to `getDevicePackets`; offline, it is never uploaded. Data you have taken but that has not uploaded yet still uploads (online), and is never handed to you again. Your streams carry on unchanged when offline mode is turned on or off.
+- **48-hour retention.** Data you don't take is deleted 48 hours after its sync — online, only once it has also uploaded; data the server doesn't have yet waits for its upload, however long. Taken data is deleted as soon as it is done: online once it has also uploaded, offline straight away. The limit is time rather than size because a band's flash holds about 3 hours of data with raw logging on but about 7 days without; 48 hours without raw logging is about 4 MB. Call at least every 48 hours to get every sample — after each sync (`syncCompleted`), say.
+- **Gaps end a stream.** If data you had not taken yet is deleted at 48 hours, the band's stream can't continue across the hole: the next call ends it with a page whose `isEndOfStream == true` (when there are held-back samples to flush) and starts a new stream at the band's next sync.
+- **Sign-out** deletes the stored data with every other on-device record.
 - **Removing the band** (`removeDeviceFromPairedDevices`) ends its stream. The next call delivers what the band left — the data stored before the removal, then the samples held back for its next sync — and ends with a page whose `isEndOfStream == true`. A band added afterwards, even the same one, starts a new stream.
-- **A new stream starts at the beginning of a sync.** Stored data from the middle of a sync whose start is gone — uploaded before offline mode was turned on — can't be parsed reliably, so it is dropped rather than delivered.
+- **A new stream starts at the beginning of a sync.** Stored data from the middle of a sync whose start is gone — deleted at 48 hours, or taken by a stream that has since ended — can't be parsed reliably, so it is dropped rather than delivered.
 - **Cost.** Parsing is CPU-bound — on a desktop core, roughly 0.5–1 s per MB of raw sensor data — and runs on a background thread, where `handler` is called too. Avoid starting a large backlog from a time-limited background job.
 
 **Server reads land in the database (SB-2422, all orgs).** Separately from offline mode, every daily server read now also saves what it returns into the tables the `get…` reads use — not just the response cache — filling only what the phone is missing, any day including today: HR / HRV / RR per point, steps / calories per hour (only hours with no band rows), and sleep per night including its stage timeline. Band data is never overwritten or marked uploaded. A day viewed online is therefore readable — and scorable — on the device later, offline mode included.
@@ -1081,6 +1120,93 @@ server's once one is known (an edit), empty before that. The SDK keeps the id on
 stamps it onto every later submit, so passing `survey.id = null` every time is now correct and
 cannot duplicate.
 
+
+#### Signal Studio notifications (SB-3095)
+
+The user's fired Signal Studio signals, pulled rather than pushed: everything the org's signals sent
+to this user on one local day, whether or not a push or email reached them. Fetch it on the same
+cadence as the dashboard.
+
+```kotlin
+suspend fun fetchSignalStudioNotifications(date: SB_CalendarDate? = null): SB_SignalStudioNotificationFeed
+suspend fun submitSignalStudioFeedback(
+    eventId: String,
+    action: SB_SignalStudioFeedbackAction,
+): SB_SignalStudioFeedback
+```
+
+- **`date = null` means today in the user's timezone**, resolved by the server from the offset of
+  the user's last sync. The feed echoes the day it used (`date`) and the offset (`tzOffsetMinutes`).
+- **One notification per fire.** A fire sent on push and email is one entry with two `deliveries`.
+  The list is ordered by `firedAtMillis`, oldest first.
+- **`deliveries[].channel` and `.status` are open strings.** Today's statuses are `enqueued`, `sent`,
+  `delivered`, `opened` and `failed`; render anything else as unknown, not as an error. Skipped fires
+  are not in the feed today, and may arrive later with a skipped status.
+- **Text follows the signal's current config.** `metricName`, `title`, `body` and `ctaUrl` are read
+  from the signal as it is now, so editing a signal changes its older fires too.
+- **Late data.** `isLate` means the data arrived after the evaluation window closed; show
+  `dataTimeMillis` (when the judged data is from) on such an item, as its push and email do.
+- **Feedback.** `DoNotShow(duration)` mutes the *signal* for this user — on every channel, this feed
+  included — until `suppressedUntilMillis` on the returned `SB_SignalStudioFeedback`. `NoFeedback`
+  sent for the same `eventId` replaces (undoes) that mute; it does not lift a mute set from another
+  fire. Re-sending is safe. `NoFeedback` on its own acknowledges one fire without muting — use it
+  for a "dismiss this one" action; the signal's later fires still arrive. The feed returns acted-on
+  fires too, with their `feedback`, so hiding is the app's job: skip fires whose `feedback.type` is
+  `NO_FEEDBACK` or `DO_NOT_SHOW`, plus any fire whose `metricId` has a `DO_NOT_SHOW` fire with
+  `suppressedUntilMillis` still ahead (a mute is recorded on the one fire it was sent for).
+- **Errors.** `SB_SignalStudioError.NotificationNotFound` (unknown `eventId`) and `InvalidRequest`
+  (bad date, mute duration out of range: `Hours` 1–8760, `Days` 1–365). Other transport errors
+  propagate as for every server call. While offline mode is on, both calls throw `SB_OfflineModeException` (see "Offline mode (SB-2422)" above).
+
+```kotlin
+data class SB_SignalStudioNotificationFeed(
+    val date: SB_CalendarDate,           // local day the server fetched
+    val tzOffsetMinutes: Int,            // UTC offset used to resolve that day
+    val notifications: List<SB_SignalStudioNotification>,
+)
+
+data class SB_SignalStudioNotification(
+    val eventId: String,                 // pass to submitSignalStudioFeedback
+    val metricId: String,                // the signal that fired
+    val metricName: String,
+    val title: String,
+    val body: String,
+    val ctaUrl: String?,                 // null when the signal has none
+    val firedAtMillis: Long,             // unix epoch ms
+    val dataTimeMillis: Long?,           // when the judged data is from; null for older fires
+    val isLate: Boolean,
+    val deliveries: List<SB_SignalStudioDelivery>,
+    val signalSnapshot: Map<String, Double>, // matched values at fire time, keyed by signal name
+    val feedback: SB_SignalStudioFeedback,
+)
+
+data class SB_SignalStudioDelivery(
+    val channel: String,                 // "push", "email", …
+    val status: String,                  // "enqueued" | "sent" | "delivered" | "opened" | "failed" | future values
+    val sentAtMillis: Long?,             // null until sent
+)
+
+data class SB_SignalStudioFeedback(
+    val type: SB_SignalStudioFeedbackType,  // NONE, NO_FEEDBACK, DO_NOT_SHOW, UNRECOGNIZED
+    val suppressedUntilMillis: Long?,       // DO_NOT_SHOW only
+)
+
+sealed class SB_SignalStudioFeedbackAction {
+    object NoFeedback
+    data class DoNotShow(val duration: SB_SignalStudioMuteDuration)
+}
+
+sealed class SB_SignalStudioMuteDuration {
+    object RestOfToday                   // until local midnight
+    data class Hours(val hours: Int)     // 1–8760, rolling from now
+    data class Days(val days: Int)       // 1–365: rest of today + N full local days
+}
+
+sealed class SB_SignalStudioError : Exception {
+    class NotificationNotFound
+    class InvalidRequest
+}
+```
 
 #### Workout modifications (SB-2217)
 
@@ -1244,6 +1370,18 @@ an identifier, not a credential — worthless without a fresh token — and `sig
 wipe, so the next user to sign in can never read the previous user's records. If that wipe fails, the
 SDK retries it before the database is next read: at the next launch, or before the next sign-in.
 Nothing is required from your app.
+
+**`signOut()` unlinks the paired band from the account server-side.** The unlink is awaited before
+the logout call, while the session's credentials still exist. It is best-effort: if it fails, it is
+logged and sign-out still completes. Your app does **not** need to call
+`updateUserDeviceInfo(…, unlinkDevice = true)` on logout; a call made after `signOut()` has no
+credentials and is dropped. iOS behaves the same way.
+
+**The SDK's database is encrypted at rest** with SQLCipher. The key is random per install and kept in
+an `EncryptedSharedPreferences` file wrapped by an Android Keystore key, so it never leaves the
+device. A database written by an earlier SDK version is converted in place the first time the new
+version opens it, so data that hasn't uploaded yet survives the update. Nothing is required from your
+app.
 
 **`signOut()` discards any recording in flight without submitting it** — activity, meditation or
 spot check, as `cancelCurrentRecording()` does. `activeRecording` is `null` and `recordingState` is
@@ -1516,6 +1654,8 @@ The returned `SB_SleepDetailDay` is populated with what the device stores, **rec
 - **`metrics`** — the locally-derivable tiles, in the server's tile order with the server's labels: **Total Time in Bed** (= wakeUp − onset + 1 min), **Total Awake**, **Light**, **Deep**, **REM Sleep** (`DURATION`), **Nocturnal HRV** (ms), **Average HR** (bpm), **Awakenings** (count), **Sleep Latency** (= onset − start), then the two editable `TimeTz` tiles **Sleep Onset** + **Wake up Time**. `SleepMetricsGrid` hides any tile whose value is `≤ 0` and full-widths the first survivor;
 - **the sleep score + contributing factors + penalties** (`sleepScore` / `scoreFactors` / `scorePenalty`), computed locally to match the server's `CalculateSleepMainScore`: `score = max(1, goalAchieved×efficiency×100 − penalties)`. Factors = **Total Sleep** (vs the user's sleep goal from `GetGoal`, default 7h), **Deep** (or **Deep And REM**), **Efficiency**; penalties (points > 0 only) = **Awakenings**, **Restlessness** (from the arm disturbances), **Latency**, and **Elevated Avg Heart Rate**. Every input is on-device. The HR penalty's **30-day resting-HR baseline** is computed on the device from each of the prior 30 nights' sleep and HR, the same way as tonight's resting HR. A night this device never recorded (before its history began, or recorded on another phone) is filled first: the read pulls that day's sleep and HR from the server — raw data only, never the server's resting HR or score — stores them, and computes the night's resting HR from them. Each missing day is pulled once per signed-in session, and later reads of the same nights are local. So the first sleep-detail read on a new device may make up to 30 days' worth of server reads (about four per day: the sleep list, the sleep detail, and the day's HR and HRV, which the recovery score also uses); in offline mode nothing is pulled, and the baseline uses the nights the device has. The HR penalty is **omitted when no prior night has a resting HR** (server parity; e.g. a new account). If the night itself has no resting HR, no score is produced and the header falls back to the empty "--" ring.
 
+**The sleep upload carries this score (SB-3146).** When a band sleep is uploaded (after its window's PPG and activity are uploaded), the SDK scores it exactly as `getSleepDetail` would for that session's wake-up: the same night (a piece resolves to the merged night containing it), the same inputs, the same calculator. The `UploadSleep` request's `SleepStats.score` is that score, and `scores_meta` is the factor map the server's `CalculateSleepMainScore` would write with it (`Goal_Achieved`, `Sleep_Efficiency`, `Deep_Sleep_Percentage` or `Deep_And_REM_Sleep_Percentage`, `Total_Awakening_Penalty`, `Movement_Penalty`, `Latency_Penalty`, and `HR_Penalty` when above 0, each with its `_Color`). `score_message` stays empty, as it does on the server for a real score. A night the phone can't score (no resting HR, no goal, no asleep minutes), or a scoring failure, uploads `score = -100` with no `scores_meta`, as before, and the server scores it itself. The score is also stored on the `sleep_sessions` row. This happens on every upload and no setting turns it off. No public API changes.
+
 Everything else the server owns and the local row does not hold is left empty/null and simply doesn't render: **bedtime recommendations**, **accounting**, the **HR / HRV / RR / SpO2 biometric graphs** (the per-epoch charts — distinct from the single-value HRV/HR tiles above), **positions**, **apnea / breathing** and **survey**. A **server-backfilled** row (a day that predated local sync) has no stages, so the timeline + stage tiles are empty while the header + window still render.
 
 ```kotlin
@@ -1659,15 +1799,16 @@ uploading and retrying it, and a host neither triggers nor observes it.
 
 Two things a host *can* observe, both about timing:
 
-* **A recording's submit can be held back for up to 90 seconds** while its result uploads. The result
-  has to reach the server ahead of the activity, so the submit waits on it exactly as it already waits
-  on the recording's biometrics. During that window the recording stays in `inflightSubmissions` at
-  `PENDING_UPLOAD`, which is what it does today whenever an upload is outstanding — so a host that
-  already renders those cards needs no change.
-* **The wait is capped.** After 90 seconds the submit goes ahead without the result, and the result is
-  uploaded on a later pass. A payload the server refuses outright (a `valueJson` that does not match
-  the algorithm's registered schema) is marked dead rather than retried, so a schema mismatch costs
-  one recording's 90 seconds rather than every recording's.
+* **A recording's submit is held back until its result uploads.** The result has to reach the server
+  ahead of the activity, so the submit waits on it exactly as it already waits on the recording's
+  biometrics — however long that takes, offline included (see "When a recording submits" below).
+  During that window the recording stays in `inflightSubmissions` at `PENDING_UPLOAD`, which is what
+  it does whenever an upload is outstanding — so a host that already renders those cards needs no
+  change.
+* **The wait is not capped** ⚠️ behavior change (SB-3105). Earlier builds submitted without the result
+  after 90 seconds. A payload the server refuses outright (a `valueJson` that does not match the
+  algorithm's registered schema, or one over the size limit) is marked dead rather than retried, and
+  stops holding the submit, so a schema mismatch costs the zone breakdown, never the workout.
 
 A recording the user deletes before it reaches the server takes its queued result with it: the result
 describes an activity that is never going to exist server-side.
@@ -1685,6 +1826,59 @@ also drives the report chart's limit lines and y-axis, so dropping them left a g
 lines at all and an axis collapsed to the HR range, while the live chart for the same workout had shown
 five. A host that renders the breakdown as a list will now show five rows rather than only the zones
 reached.
+
+#### When a recording submits (SB-3105)
+
+**A recording submits only once all of its data has uploaded** ⚠️ behavior change. Every recording
+type (activity, meditation, spot check, confirmed detected activity) uploads its window's live
+measures (per-second HR / HRV / RR / beat-to-beat intervals, sent under the recording's own start
+timestamp) and, where an algorithm ran, its algorithm result — then, and only then, the submit. A
+phone that finishes a recording offline holds it in `inflightSubmissions` at `PENDING_UPLOAD` until it
+is back online and those uploads land, however many hours that is.
+
+Earlier builds force-submitted after 90 seconds with whatever had uploaded. The server scores a
+workout's heart-rate calories once, at submit, so a force-submitted workout was scored from sparse
+passive HR instead of its per-second HR. That fallback existed because the result screen used to wait
+on the submit; it no longer does, so the fallback is gone.
+
+What a host sees:
+
+* **The submit-result event can arrive hours later.** `biometricRecordResult` (and the row leaving
+  `PENDING_UPLOAD`) fires when the submit RPC returns, which can now be hours after the recording
+  ended rather than within about 90 seconds.
+* **Nothing the user sees needs to wait for it.** A spot check's report comes from `spotCheckReport`
+  and an activity's or meditation's from `activityReport` / `meditationReport`, all at finalize
+  (§5.11). The finalize itself still waits a bounded time for the band to hand its data to the phone,
+  and that bound is unchanged; it is the phone→server submit that no longer gives up.
+* **Nothing fails on a clock; only the server's answers count.** The old 24 h "still pending →
+  `FAILED`" cap is gone, for recording submissions, queued surveys and queued workout edits alike. A
+  recording still waiting for its own data to upload never fails, however long it waits.
+
+#### When the SDK gives up on an upload (SB-3105)
+
+The SDK gives up on an item only after the **server** has answered it with failures. Being offline
+never counts. Every failure is sorted one of four ways:
+
+| failure | examples | effect |
+|---|---|---|
+| no answer from the server | gRPC `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `CANCELLED`, no network, timeouts | never counts — retried with backoff for as long as it takes; the data stays on the phone |
+| re-auth | gRPC `UNAUTHENTICATED`, a missing token | never counts — sign-in has its own re-auth path |
+| a verdict on the payload | gRPC `INVALID_ARGUMENT`, or an explicit "rejected" response code (a submit's `INVALID_TIMESTAMPS` / `MISSING_METADATA` / `INVALID_METADATA`, a biometrics `*_DATAPOINTS_ISSUE`, a live-measures `DATA_TOO_BIG`, an edit's `INVALID`) | given up on at once |
+| any other server answer | `INTERNAL`, `UNKNOWN`, `NOT_FOUND`, `PERMISSION_DENIED`, `RESOURCE_EXHAUSTED`, a generic non-`OK` code | one strike per answer; given up on at **10** strikes |
+
+"Given up on" means, per item:
+
+* **A recording's submit** goes to `FAILED` (muted "Couldn't sync" card; `retrySubmission` re-drives
+  it and starts the count over). A spot check also emits `biometricRecordResult` with `error`.
+* **A queued survey or workout edit** goes to `FAILED`. An edit whose workout the server does not
+  have yet (`NOT_FOUND` while the recording is still landing) and a survey the server could not link
+  yet are the expected waits, not strikes.
+* **A page or chunk of the submit gate's data** — passive biometrics, engine/step packets, a
+  recording's live measures, an algorithm result — is dropped (marked uploaded) so it stops holding
+  the recording's submit. The rest of the recording still uploads and submits.
+
+Strike counts persist across relaunches and are cleared when the item succeeds or is given up on,
+and on sign-out.
 
 #### Which zone a row is: `SB_HRZone` (SB-2355) ⚠️ interface change
 
@@ -1902,6 +2096,15 @@ card is the app declining to show data it holds. Each entry carries a real `SB_W
 shape the timeline read returns — so it renders through the host's existing row view and routes through
 its existing detail screens.
 
+The entry's `metrics` follow the server's row, so nothing changes when the server's copy replaces it: an
+activity carries its duration and calories and **no BPM** (SB-3105 — the server gives heart rate only to
+meditation and spot check rows; earlier builds showed a BPM chip on a local activity row that vanished on
+upload). The average heart rate stays on the report the row opens.
+
+Show the entry's `status` on the row itself — "Uploading" while `PENDING_UPLOAD`, "Couldn't sync" once
+`FAILED`, as iOS does. The in-flight card for the same submission is dropped in favor of the row, so the
+row is the only place the user can see the recording hasn't reached the server yet.
+
 Four merge rules, and each one is a bug if dropped:
 
 | rule | why |
@@ -1962,14 +2165,17 @@ happened.
 type and no state machine for a host to reproduce, because a detection is only published once:
 
 * the band has synced past the activity's end (its data is on the phone), **and**
-* it is still today's, **and**
 * it does not overlap a recording the user made themselves — the detection algorithm keeps running
   during a manual recording, so the same minutes can arrive twice, and the user's own recording wins.
 
-A detection failing any of those is simply absent. Ones from an earlier day are retired
-automatically (there is nowhere left to answer them) the moment the calendar day changes, and the
-flow re-emits without them — a host showing the card on "today" needs no date filter of its own.
-Ones already answered are retired too.
+A detection failing either is simply absent. Ones already answered are retired.
+
+**An unanswered detection does not expire (SB-3115).** It stays in `detectedActivities` across
+midnight, for as long as it goes unanswered (the SDK's 90-day local retention is the only bound).
+The list is oldest first and can span several days, so a host that shows it on a "today" surface
+should show the activity's **date** whenever it is not today's — compared in the activity's
+`tzOffsetMinutes`, like the time. Before SB-3115 the SDK retired these at local midnight; the
+`EXPIRED` status that recorded it is no longer written.
 
 The sync check is needed because the bookend can arrive before the data it bookends. A detection
 does **not** wait for that data to reach the server: like a recording the user started, confirming
@@ -2340,7 +2546,7 @@ Read it as a worked example of the request, the response, and what the app does 
   `SB_DailyTemperatureTrending` (reuses `SB_SkinTemperature.Point`) — the server's day from `fetchDailyTemperature(date)`; `SB_TemperatureRangeTrending`(+`SB_TemperatureTrendingGraph`; reuses `SB_WMYGraph`) — the sleep + daily W/M/Y series from `fetchRangeTemperature` (§5.13). All Celsius.
   `SB_SpO2`(+`SB_SpO2.Point`; reuses `SB_HRPointType`) — on-device day summary from `getSpO2(date)`, in percent; each point tagged ASLEEP / AWAKE (SB-1433).
   `SB_BiometricBaselines`(+`SB_BiometricBaseline`) — a day's resting HR / HRV / respiratory rate / SpO2 against their 30-day baselines, from `getBiometricBaselines(date)` (§5.8.1).
-  `SB_DevicePacketBatch`, `SB_DeviceDataStream`(+`csvHeader`) — one page of a band's raw device data as per-stream CSV, from `getDevicePackets` in offline mode (SB-2630).
+  `SB_DevicePacketBatch`, `SB_DeviceDataStream`(+`csvHeader`) — one page of a band's raw device data as per-stream CSV, from `getDevicePackets` in either mode (SB-2630, SB-3162).
   `SB_StressIndexDay`(+`SB_StressIndexDay.Point`; reuses `SB_HRPointType`) — a day's continuous stress index from `getStressIndex(date)` / `fetchStressIndex(date)` (§5.9.1): points plus SDK-calculated `latest`/`min`/`max`/`sleepAverage`/`daytimeAverage`.
   `SB_HRDataPoints`(+`SB_HRDataPoint`, `SB_HRPointType{AWAKE,ASLEEP}`) — local-first day HR from `getHRPoints(date)` (§5.2); the container computes `averageHR`/`lowestHR`/`highestHR` on the fly and carries a stored `restingHR` (all nullable, never a misleading 0).
   `SB_HRVDataPoints`(+`SB_HRVDataPoint`; reuses `SB_HRPointType`) — local-first day HRV from `getHRVPoints(date)` (§5.3); the container computes `averageHRV`/`lowestHRV`/`highestHRV` on the fly and carries a stored `restingHRV` (all nullable, never a misleading 0).
@@ -2364,11 +2570,14 @@ Read it as a worked example of the request, the response, and what the app does 
   `insightPercentage: Int` (share of the population the user beats, 0–100) — so the host can build
   and localize the insight sentence itself. The server-preformatted English `insightText` is
   deprecated but still sent; fall back to it when `insightValue == 0f` (proto3 has no presence).
+- **Signal Studio** — `SB_SignalStudioNotificationFeed`, `SB_SignalStudioNotification`,
+  `SB_SignalStudioDelivery`, `SB_SignalStudioFeedback`, `SB_SignalStudioFeedbackType`,
+  `SB_SignalStudioFeedbackAction`, `SB_SignalStudioMuteDuration` (§5, SB-3095).
 - **Meditation** — `SB_MeditationGraph`.
 - **Events / elements** — `SB_NotificationElement`.
 - **Surveys / agreements** — `SB_BriefSurvey`(+Question/Answer/Type), `SB_AgreementType`.
 - **Goals / config** — `SB_Goals`, `SB_AppConfig`, `CacheStrategy`, `SB_ViewGranularity`.
-- **Errors / results** — `SB_InsightError`, `SB_RecordStage`, `SB_UnitType`.
+- **Errors / results** — `SB_InsightError`, `SB_SignalStudioError`, `SB_RecordStage`, `SB_UnitType`.
 - **Top-level config** — `SB_Environment` (DEVELOPMENT/PRODUCTION), `SB_LogLevel` (V/D/I/W/E),
   `SB_NetworkStatus` (UNREACHABLE/WIFI/CELLULAR/OTHER).
 - **Analytics** — `SB_AnalyticsEvent` (`name` + `properties: Map<String,String>`).
