@@ -36,11 +36,11 @@ dependencyResolutionManagement {
 
 ```kotlin
 dependencies {
-    implementation("com.sensorbio:sensorbio-sdk:7.0.0")
+    implementation("com.sensorbio:sensorbio-sdk:7.2.1")
 }
 ```
 
-(Groovy DSL is equivalent: `maven { url '…' }` + `implementation 'com.sensorbio:sensorbio-sdk:7.0.0'`.)
+(Groovy DSL is equivalent: `maven { url '…' }` + `implementation 'com.sensorbio:sensorbio-sdk:7.2.1'`.)
 
 ## What you get
 
@@ -125,6 +125,45 @@ See [`com/sensorbio/sensorbio-sdk/maven-metadata.xml`](com/sensorbio/sensorbio-s
 `SDK_INTERFACE.md` documents the public surface as of each release.
 
 ## Release notes
+
+### v7.2.1 — December 10, 2026
+
+This release covers 7.1.0, 7.2.0 and 7.2.1. Nothing in an existing integration has to
+change, but check the `getDevicePackets` and `reset()` notes below.
+
+**Behavior changes that need handling**
+
+- **`getDevicePackets` works in online and offline mode.** It used to deliver
+  data only in offline mode. Online, the data is still uploaded as before and
+  is now also available to you. Data you don't take is kept for 48 hours
+  instead of indefinitely, and turning offline mode off no longer ends the
+  streams.
+- **`reset()` is a factory reset.** The band deletes its settings and any
+  unsynced data, then reboots. The docs used to call it a plain reset. Don't
+  call it after a failed firmware update: the SDK handles that.
+
+**New**
+
+- **Signal Studio notifications.** `fetchSignalStudioNotifications(date)`
+  returns the user's fired signals for a day, and
+  `submitSignalStudioFeedback(eventId, action)` records their response,
+  including muting a signal for a while.
+- **The SDK's database is encrypted at rest** with SQLCipher. An existing
+  database is converted in place on first open, so data that hasn't uploaded
+  yet survives the update. SQLCipher arrives as a POM dependency; nothing to
+  declare.
+
+**Fixes and improvements**
+
+- **Failed firmware updates on band firmware before 2.8.0** now send the
+  band's reset themselves. `DEVICE_RESET_REQUIRED` is now retryable.
+- **Detected activities stay until they're answered**, including past
+  midnight.
+- **Countdowns never record past their target.**
+- **Recordings submit only after their data has uploaded**, and the SDK
+  reconnects promptly when the network comes back.
+- New analytics: refused sync fetches are reported with their triggers, and
+  `device firmware update failed` carries how far the update got.
 
 ### v7.0.0 — December 3, 2026
 
