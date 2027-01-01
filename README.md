@@ -36,11 +36,11 @@ dependencyResolutionManagement {
 
 ```kotlin
 dependencies {
-    implementation("com.sensorbio:sensorbio-sdk:7.2.1")
+    implementation("com.sensorbio:sensorbio-sdk:8.0.1")
 }
 ```
 
-(Groovy DSL is equivalent: `maven { url '…' }` + `implementation 'com.sensorbio:sensorbio-sdk:7.2.1'`.)
+(Groovy DSL is equivalent: `maven { url '…' }` + `implementation 'com.sensorbio:sensorbio-sdk:8.0.1'`.)
 
 ## What you get
 
@@ -126,7 +126,51 @@ See [`com/sensorbio/sensorbio-sdk/maven-metadata.xml`](com/sensorbio/sensorbio-s
 
 ## Release notes
 
+### v8.0.1 — December 31, 2026
+
+This release covers 8.0.0 and 8.0.1. **Update promptly: it restores REM sleep.** It also
+removes four methods, so an integration that calls them needs the edits below.
+
+**Important fix**
+
+- **REM sleep works again.** In releases 3.3.0 to 7.2.1, the sleep library stopped
+  accepting data on December 25, 2026 (UTC), so nights after that have no REM. Update
+  to 8.0.1 to get REM on new nights.
+
+**Breaking changes**
+
+- **`requestPasswordReset` and `SB_RequestPasswordResetOutcome` are removed.** Users
+  created with `registerUser` have no Sensor Bio password to reset. Delete the call.
+- **`submitInsightsFeedback` is removed.** There is no replacement.
+  `SB_InsightFeedback` stays as a field on insights.
+- **`fetchRangeSpO2`, `rangeSpO2Updates`, `SB_SpO2RangeTrending` and
+  `SB_SpO2RangeGraph` are removed.** Use `fetchDailySpO2`, `dailySpO2Updates` or
+  `getSpO2(date)`.
+- **`fetchTrainedActivities` is removed.** Use `fetchActivityList()`.
+  `SB_TrainedActivity` is deprecated.
+
+**Behavior changes**
+
+- **Recording and unpairing calls now run on the main thread.** You can still call
+  them from any thread. Off the main thread, non-`suspend` calls such as
+  `pauseRecording()` return before the change lands, so collect the flow instead of
+  reading `.value` straight after.
+- **Sleep detection rules changed.** A night with no valid HR or HRV is now kept, and
+  a merged sleep replaces every stored sleep it overlaps.
+
+**New**
+
+- **The `spo2` stream now delivers readings** when the band reports a valid SpO2
+  (70–100%). It was declared before but never sent anything.
+
+**Fixes**
+
+- Nights that open with deep sleep are no longer trimmed by mistake.
+- Cached data for today appears at once instead of waiting for the server.
+
 ### v7.2.1 — December 10, 2026
+
+> Nights after December 25, 2026 have no REM in this release. Use 8.0.1 or later.
 
 This release covers 7.1.0, 7.2.0 and 7.2.1. Nothing in an existing integration has to
 change, but check the `getDevicePackets` and `reset()` notes below.
