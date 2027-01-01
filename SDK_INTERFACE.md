@@ -12,7 +12,7 @@ This document describes the **public** customer-facing surface of the SensorBio 
 
 > **Visibility note.** This covers the customer-facing API only. SDK-internal symbols and first-party
 > (`internal`-flavor) API are not part of the published binary and are not documented in the customer
-> copy. SDK `version = "7.2.1"`.
+> copy. SDK `version = "8.0.1"`.
 
 > **Backend guide.** Registration needs one endpoint on your own server, which mints the single-use
 > SDK token your app hands to the SDK. [§6](#6-minting-sdk-tokens--your-backend) is the guide for
@@ -44,7 +44,7 @@ dependencyResolutionManagement {
 
 // app/build.gradle.kts
 dependencies {
-    implementation("com.sensorbio:sensorbio-sdk:7.2.1")
+    implementation("com.sensorbio:sensorbio-sdk:8.0.1")
 }
 ```
 
@@ -162,6 +162,35 @@ App identity is set-once config passed into `initialize(context)`; every field o
 
 `SensorBioSDK` is a Kotlin `object` (the single entry point). It exposes observable state, one-shot
 event streams, recording control, device & BLE control (§3.4), and the flat server-API methods (§5).
+
+#### Threading (SB-3174) ⚠️ behaviour change
+
+**Reading is safe from any thread.** Every `StateFlow` and `SharedFlow` on the facade (§3.1, §3.2) is
+thread-safe. Read `.value`, or `collect` it, from any thread or dispatcher. Android has no
+equivalent of the iOS rule that SDK properties must be read on the main thread. On iOS, Combine's
+`@Published` can crash when read off main; Kotlin flows can't.
+
+**The control calls that change recording or paired-device state run on the main thread.** The SDK
+moves them there itself, so you can call them from any thread:
+
+- recording: `pauseRecording()`, `resumeRecording()`, `cancelCurrentRecording()`,
+  `finishCurrentRecording()`, `endCoherence()`, `resumeActiveRecording()`, and the `suspend` starters
+  `recordDetailedBiometrics(…)`, `recordActivity(…)`, `recordMeditation(…)` and `startCoherence(…)`;
+- paired device: `removeDeviceFromPairedDevices(id)` and `migrateDeviceTypeAfterFlash()`.
+
+This is the same set iOS makes `@MainActor` for SB-3174. Called from the main thread, nothing changes.
+The non-`suspend` calls run inline, and their effects (for example `isRecordingPaused`, `pairedDevice`
+and `haveDevice`) are visible as soon as the call returns. Called from another thread, a non-`suspend`
+call now **posts** its work to the main thread and returns at once, so the matching flow updates a
+moment later. Collect the flow rather than reading `.value` straight after the call. The `suspend`
+calls switch to `Dispatchers.Main.immediate` internally, so you can call them from any dispatcher.
+
+Before this change these calls ran on the caller's thread. Called from a background dispatcher, they
+raced the recording engine's main-thread timer, which could throw `ConcurrentModificationException`
+or leave the countdown wakelock held. Remove could also race a sync batch and write the removed band
+back to disk. The SDK's own background writers (the sync-progress model behind `percentSynced` and
+the paired-device record behind `pairedDevice` / `haveDevice` / `lastSyncd`) are now serialized
+internally too. That fixes a brief stale `percentSynced` after a disconnect.
 
 ### 3.1 Observable state — `StateFlow` (collect from a ViewModel)
 
@@ -283,7 +312,7 @@ event streams, recording control, device & BLE control (§3.4), and the flat ser
 | `biometricRecordProcessed` | `Unit` | spot-check data synced + submit dispatched; host resets post-biometric UI |
 | `hr` / `hrv` / `rr` / `snr` / `bbi` / `ppg` | `SB_HeartRateSample` / `SB_HrvSample` / `SB_RespiratoryRateSample` / `SB_SnrSample` / `SB_BbiSample` / `SB_PpgSample` | high-frequency per-sample biometric streams during a live/manual session (buffered + `DROP_OLDEST`) |
 | `ecg` | `SB_EcgSample` | ECG waveform samples (V3 hardware) |
-| `spo2` | `SB_Spo2Sample` | standalone live SpO2 stream (declared for parity; surfaced via synced trending) |
+| `spo2` | `SB_Spo2Sample` | live SpO2 readings (%), fed from the band's PPG metrics results — the band streams no SpO2 packet — so one arrives whenever a result carries a valid SpO2 (70–100 %), stamped on arrival |
 | `sleepStored` | `Unit` | a sleep session was decoded + stored on-device |
 | `sleepUploaded` | `Unit` | a sleep session finished uploading; host refreshes affected UI (e.g. dashboard) |
 | `sleepDetected` | `SB_DetectedSleep` | a valid auto-detected on-device sleep session was finalized (start/end epoch ms); host prompts the post-sleep survey |
@@ -585,6 +614,9 @@ The host never resets the band after a failed update; it just retries. On firmwa
 
 ### 3.3 Recording control (suspend, on the facade)
 
+Every call below can be made from any thread; the SDK runs them on the main thread (see
+[Threading](#threading-sb-3174--behaviour-change) under §3).
+
 | Member | Signature | Notes |
 |---|---|---|
 | `recordDetailedBiometrics` | `suspend (duration, minDuration) -> Unit` | spot-check, **awaits the whole session end-to-end**; auto-finalizes on the countdown or via `finishCurrentRecording()`. The report arrives earlier, on `spotCheckReport` (§3.2). Throws `NonPositiveDuration` (a `duration` ≤ 0, before the band is touched — SB-3027; it used to crash)/`NoPairedDevice`/`BleStartFailed`/`TooShort`/`BleStopFailed`/`NotEnoughData`/`StillSyncing`; cancel the coroutine to abort |
@@ -885,13 +917,13 @@ all-set screen.
 |---|---|---|
 | `connect` | `(id: String) -> Unit` | manual reconnect of the paired device; **not** used for pairing |
 | `disconnect` | `(id: String? = null) -> Unit` | drop the connection (null = current device) |
-| `removeDeviceFromPairedDevices` | `(id: String) -> Unit` | unpair |
+| `removeDeviceFromPairedDevices` | `(id: String) -> Unit` | unpair. Any thread; runs on the main thread, so from elsewhere `pairedDevice` / `haveDevice` clear just after it returns (SB-3174) |
 | `reset` | `() -> Unit` | send the connected band its reset command. This is a **factory reset**: the band deletes its storage pointers, every setting and its data key, then reboots, so unsynced data is lost. The outcome arrives on `deviceReset` (§3.2). Don't call it after a failed update: `updateFirmware` sends it itself when the band needs it (§3.2.4) |
 | `userLED` | `suspend (red=…, green=…, blue=…, blink=…, seconds: Int)` | LED control (awaits the BLE write) |
 | `hapticMotor` | `suspend (pulse: Boolean = false, intensity: Int, seconds: Int)` | run the haptic motor (awaits the BLE write). `pulse` = pulse vs. solid (haptic analogue of `blink`); `intensity` is 0..100% |
 | `updateFirmware` / `setFirmwareUpdateDeviceId` | `suspend (delay?, size?)` *(throws `SB_FirmwareUpdateError(code)`)* / `(deviceId: String?)` | update the band to `latestFirmwareVersion`: the SDK downloads the image through the Sensr API (`ListFirmwareVersions` → `GetFirmwareDownloadURL`) and flashes it — the host supplies no image. Download progress on `firmwareDownloadProgress`, flash progress on `firmwareProgress` (§3.2). On failure it throws `SB_FirmwareUpdateError`, whose `code` (`SB_FirmwareUpdateError.Code`) says what the user can do — pick the message from the code; `message` is diagnostic text. `canRetry` is true for `DOWNLOAD_FAILED`, `FLASH_FAILED` and `DEVICE_RESET_REQUIRED`; the host never resets the band before retrying. See §3.2.4 for the codes. Cancelling the calling coroutine is not reported as an `SB_FirmwareUpdateError` (and no failure event is sent): the `CancellationException` propagates unchanged. `delay`/`size` override the adaptive frame defaults. Each call reports `device firmware update failed` or `device firmware update successful` on `analyticsEvents` (§3.2.3). `setFirmwareUpdateDeviceId` is the session-guard seam |
 | `updateConnectedDeviceFirmware` | `(packet: SB_FirmwareVersionPacket) -> Unit` | apply a resolved firmware-version packet to the connected device |
-| `migrateDeviceTypeAfterFlash` | `() -> Unit` | call after a flash completes: if the device was an Alter/AlterV2 migrated onto Sensr firmware, rewrite its stored type to the Sensr equivalent + re-register so the forced-update gate stops re-firing on reconnect. No-op for a same-type flash |
+| `migrateDeviceTypeAfterFlash` | `() -> Unit` | call after a flash completes: if the device was an Alter/AlterV2 migrated onto Sensr firmware, rewrite its stored type to the Sensr equivalent + re-register so the forced-update gate stops re-firing on reconnect. No-op for a same-type flash. Any thread; runs on the main thread (SB-3174) |
 | `setAskForDeviceResponse` | `(enable: Boolean) -> Unit` | device button-tap prompting. **Not needed for pairing** — `beginPairing` runs the LED/haptic confirmation and the button listening itself; reach for this (and `userLED` / `hapticMotor`) only for your own device interactions outside a pair |
 | `syncDeviceData` | `suspend (force: Boolean = false) -> …` | trigger a packet-count sync |
 | `airplaneMode` | `suspend () -> Unit` | put the connected device into airplane mode; persists + publishes `deviceAirplaneModeOn`, cleared on next connect |
@@ -968,25 +1000,40 @@ Called directly on `SensorBioSDK.<method>(…)`. One-shot reads are `suspend fun
 | Local-first sleep | `getSleepDetail(date: Instant) -> SB_SleepDetailDay?` *(local-first read — same shape as the server `fetchSleepDetail`, rebuilt from the on-device `sleep_sessions` row; see §5.7)* |
 | Local-first sleep graphs | `getSleepHR(sessionEndTimestamp: Long)`, `getSleepHRV(…)`, `getSleepRR(…)` — each `-> List<SB_TimeValuePoint>` *(the session's HR / HRV / RR timeseries for the sleep biometric graphs; local-first with server-detail fallback; see §5.7)* |
 | Local-first sleep disturbances | `getSleepArmDisturbances(sessionEndTimestamp: Long) -> List<SB_SleepDisturbancePoint>` *(the session's arm-restlessness severity timeline, bucketed from on-device `activity_packets`; colour-free `SB_SleepDisturbanceLevel` per epoch; fully local, no fallback; see §5.7)* |
-| Trending | `fetchRangeHR`/`fetchDailyHR`, `fetchRangeHRV`/`fetchDailyHRV`, `fetchRangeRR`/`fetchDailyRR`, `fetchRangeSpO2`/`fetchDailySpO2`, `fetchCalories`, `fetchSteps`, `fetchDailyActivityDetail`, `fetchRangeRecovery`/`fetchDailyRecovery` *(all take `date: Instant`; `forceRemote` optional)*. **All four daily biometric reads return the same `SB_BiometricDailyTrending` — see §5.10.** Stale-then-fresh `Flow` siblings: `rangeHRUpdates`/`dailyHRUpdates`, `rangeHRVUpdates`/`dailyHRVUpdates`, `rangeRRUpdates`/`dailyRRUpdates`, `rangeSpO2Updates`/`dailySpO2Updates`, `caloriesUpdates`, `stepsUpdates`, `dailyActivityDetailUpdates`, `rangeRecoveryUpdates`/`dailyRecoveryUpdates`. *(`fetchDailyRecovery`/`dailyRecoveryUpdates` are computed on-device where possible — see §5.8; `fetchDailyActivityDetail`/`dailyActivityDetailUpdates` likewise for `DAY` — see §5.9)* |
+| Trending | `fetchRangeHR`/`fetchDailyHR`, `fetchRangeHRV`/`fetchDailyHRV`, `fetchRangeRR`/`fetchDailyRR`, `fetchDailySpO2` *(daily only — the range SpO2 read was removed, see "Removed public methods" below)*, `fetchCalories`, `fetchSteps`, `fetchDailyActivityDetail`, `fetchRangeRecovery`/`fetchDailyRecovery` *(all take `date: Instant`; `forceRemote` optional)*. **All four daily biometric reads return the same `SB_BiometricDailyTrending` — see §5.10.** Stale-then-fresh `Flow` siblings: `rangeHRUpdates`/`dailyHRUpdates`, `rangeHRVUpdates`/`dailyHRVUpdates`, `rangeRRUpdates`/`dailyRRUpdates`, `dailySpO2Updates`, `caloriesUpdates`, `stepsUpdates`, `dailyActivityDetailUpdates`, `rangeRecoveryUpdates`/`dailyRecoveryUpdates`. *(`fetchDailyRecovery`/`dailyRecoveryUpdates` are computed on-device where possible — see §5.8; `fetchDailyActivityDetail`/`dailyActivityDetailUpdates` likewise for `DAY` — see §5.9)* |
 | Sleep | `fetchSleepDetail(endDate: Instant, endTimestamp, forceRemote?)`, `fetchSleepAggregation(date: Instant, …, forceRemote?)` *(+ `sleepDetailUpdates(endDate: Instant, endTimestamp, forceRemote?): Flow<SB_SleepDetailDay>` / `sleepAggregationUpdates(date: Instant, …, forceRemote?): Flow<SB_SleepDetailAggregated>` stale-then-fresh streams)*, `fetchSleepSessions(date: Instant)`, `deleteSleepSession(endTimestamp, date: Instant)`, `modifySleepSession(onset: Instant, wakeUp: Instant, endTimestamp, date: Instant) -> String`, `addSleepSession(onset: Instant, wakeUp: Instant)` *(writes throw `SB_SleepWriteError`)* |
 | Workouts | `fetchWorkoutDetail(workoutTime: Instant)` *(falls back to the locally-built report — §5.11)*, `modifyWorkout(action, date: Instant, timestamp: Instant, …)`, `fetchWorkoutSummary(date: Instant, granularity: SB_SummaryGranularity, workoutName, workoutTime: Instant)`, `fetchWorkoutTimeline(…, direction: SB_PageFetchDirection) -> SB_WorkoutTimelineResult`, `workoutTimelineUpdates() -> Flow<SB_WorkoutTimelineResult>` *(stale→fresh first page — §5.12)*, `fetchWorkoutRecordingInfo` |
 | In-flight submissions | `reconcileSubmissions(entries: List<SB_WorkoutEntry>)` *(flip matched in-flight cards → processed; call after each `fetchWorkoutTimeline` with `result.items.flatMap { it.entries }`; no network)*, `retrySubmission(startTimestamp)` *(re-drive a FAILED submission)* — observe via `inflightSubmissions` (§3.1) |
 | Local-first reports | `localRecordingEntries() -> List<SB_LocalRecordingEntry>` *(suspend; real timeline rows for recordings the server hasn't returned — §5.11)*, `localWorkoutDetail(startTimestamp)`, `localMeditationGraph(startTimestamp)`, `localSpotCheckDetails(startTimestamp)` *(all suspend; the stored report, or null)* |
-| Activities | `fetchActivityList(forceRemote: Boolean = false) -> SB_ActivityRecordingList` *(network-first, so `recent` reflects the latest workouts; `forceRemote = false` falls back to the last cached list when offline)*, `fetchTrainedActivities()` |
+| Activities | `fetchActivityList(forceRemote: Boolean = false) -> SB_ActivityRecordingList` *(network-first, so `recent` reflects the latest workouts; `forceRemote = false` falls back to the last cached list when offline)* |
 | Spot-check | `fetchSpotCheckDetails(recordingId)` *(one-shot suspend read; throws on RPC error)* |
 | Recording meta | `fetchRecordingMetaInfo(type) -> List<SB_RecordingSessionMetaItem>`, `deleteRecordingMeta(id, name, type)` |
-| Insights | `fetchNewInsights`, `submitInsightsFeedback`, `fetchPopulationInsightsMetricList`, `fetchPopulationInsights` |
+| Insights | `fetchNewInsights`, `fetchPopulationInsightsMetricList`, `fetchPopulationInsights` |
 | Signal Studio | `fetchSignalStudioNotifications(date: SB_CalendarDate? = null) -> SB_SignalStudioNotificationFeed`, `submitSignalStudioFeedback(eventId, action: SB_SignalStudioFeedbackAction) -> SB_SignalStudioFeedback` *(suspend; network-only; refused in offline mode — see below)* |
 | Meditation | `fetchMeditationGraph(date: Instant, sessionTimestamp)` *(falls back to the locally-built report — §5.11)* |
 | Surveys | `submitBriefSurvey(survey)` *(suspend; returns once the answers are durable — the SDK owns when they go on the wire, see below)* |
 | Goals | `fetchGoals()`; `updateGoals(steps, calories, sleep)` *(suspend → `SB_UpdateGoalsOutcome`)* |
 | Stats | `fetchDailyStats(startDate, days, includeBiometrics, includeSleep, includeSteps)` |
 | Agreements | `shouldRequestAgreement`, `acceptAgreements(tosVersion, healthDataVersion)`, `acceptCurrentAgreements` *(suspend)* |
-| Account | `updateUserProfile(SB_UserProfileUpdate)`, `changePassword(currentPassword, newPassword)`, `requestPasswordReset`, `checkEmailAvailability`, `validateAccountRequirements(SB_ValidateAccountRequirementsRequest) -> SB_ValidateAccountRequirementsResult`, `refreshUser`, `hydrateSession`, `generateTemporaryAuthToken() -> String?`, `registerApp(deviceId)` *(`hydrateSession` is `suspend` and returns `SB_HydrateSessionResult` — see §2.1.1)* |
+| Account | `updateUserProfile(SB_UserProfileUpdate)`, `changePassword(currentPassword, newPassword)`, `checkEmailAvailability`, `validateAccountRequirements(SB_ValidateAccountRequirementsRequest) -> SB_ValidateAccountRequirementsResult`, `refreshUser`, `hydrateSession`, `generateTemporaryAuthToken() -> String?`, `registerApp(deviceId)` *(`hydrateSession` is `suspend` and returns `SB_HydrateSessionResult` — see §2.1.1)* |
 | Recording submit | `createActivitySession(activityName, startEpochMs, durationSecs)` *(suspend; manual after-the-fact log. Inputs the server would refuse throw `SB_ManualActivityError` — `StartsBeforeEarliest(earliestEpochMs)`, `StartsInFuture` (more than a minute ahead), `NonPositiveDuration` — and nothing is queued, so they never become a "Couldn't sync" card; SB-2866)*, `earliestManualActivityStartMs: Long` *(the earliest start it accepts: the account's creation time rounded up to the next minute, never earlier than the server's 2001-09-09 floor, which is also the value when the creation time is unknown — bound the start-date picker to it)* |
 | Session | `registerUser(userId, email?, sex?, birthdayYear?, birthdayMonth?, birthdayDay?, heightCm?, weightKg?, imperialUnits, activationCode?) -> SB_RegisterUserOutcome` *(SDK-key register-or-login; org creds come from `sdkCredentials` — see §5.1; this is the SDK's **only** registration path)*, `signOut()`, `persistUser`, `deleteAccount`, `clearSession`, `clearPrefsOnLogout` *(`signOut`/`clearSession` cancel only the SDK's own WorkManager jobs; the host app's WorkManager work is left running; SB-2402)* *(signed-in identity is observable — see §3.1 `session`/`userProfileFlow`)* |
 
+
+#### Removed public methods (SB-3167) ⚠️ breaking
+
+No first-party app called these, so they were removed from the public surface. iOS removes the same calls.
+
+| Removed | Server RPC | Instead |
+|---|---|---|
+| `requestPasswordReset(email): SB_RequestPasswordResetOutcome` | `ForgetPassword` | None needed. Users an SDK integration creates (`registerUser`) have no Sensor Bio email or password, so there is nothing to reset. |
+| `submitInsightsFeedback(insightId, feedback)` | `ProvideNewInsightsFeedback` | None. `SB_InsightFeedback` stays, as the `feedback` field on `SB_NewInsights` items. |
+| `fetchRangeSpO2(date, granularity, forceRemote)`, `rangeSpO2Updates(date, granularity, forceRemote)` | `GetSPO2TrendingGraph` | `fetchDailySpO2` / `dailySpO2Updates` for a day's trending, or `getSpO2(date)` for the on-device read. |
+| `fetchTrainedActivities(): List<SB_TrainedActivity>` | `ListActivities` | `fetchActivityList()` for the recordable-activity list. |
+
+Types removed with them: `SB_RequestPasswordResetOutcome`, `SB_SpO2RangeTrending`, `SB_SpO2RangeGraph`. `SB_TrainedActivity` is now `@Deprecated`: nothing returns it, and it will be removed in a later release.
+
+Code that called any of these no longer compiles against this version; delete the call or move to the replacement above.
 
 #### One read per day ⚠️ behavior change
 
@@ -1005,7 +1052,7 @@ An organization can turn on **offline mode** in its white-label settings when it
 - **Nothing is uploaded.** Metrics from the band are still decoded and stored exactly as before, pending, but no upload work is enqueued: biometrics, activity, steps, temperature, sleep, recording submissions, surveys, workout edits, algorithm results, battery and last-sync telemetry. Upload jobs that carry a request file are kept on disk and held. When the organization turns offline mode off, the held jobs are re-enqueued and every upload type is flushed, so the backlog uploads.
 - **Raw device data packets are not uploaded.** They stay on the device for up to 48 hours, for your app to collect as CSV with `getDevicePackets` — which works the same in both modes (see [Device data export](#device-data-export-sb-2630--interface-change) below); offline mode only stops the upload. Turning offline mode off uploads whatever is still stored. Raw sensor logging follows the organization's setting in offline mode too (`rawDataEnabled`). With it off, what is kept is the summary data the band always syncs (steps, events, activity, skin temperature, BBI, PPG results, …); with it on, the raw waveforms (PPG, accelerometer, gyroscope, ECG) are kept alongside it. The band is still acked.
 - **Server reads fail.** Every `fetch…` method and every `…Updates` flow throws `SB_OfflineModeException`, even when a cached copy exists — except the configuration reads still allowed below (`fetchGoals`), and the dashboard (`fetchDashboardData` / `dashboardUpdates`), which returns the day assembled on the device (`getDashboardData`). The on-device `get…` reads keep working, and never fall back to the server; `getDashboardData` builds the dashboard from them. Writes that go to the server (`addSleepSession`, `updateGoals`, profile updates, …) fail the same way.
-- **Still allowed:** sign-in and sign-up, token refresh, sign-out, account deletion, password change, agreements, the white-label settings fetch itself, reading goals, the enabled-algorithm list, and device linking / locked devices.
+- **Still allowed:** sign-in and sign-up, token refresh, sign-out, account deletion, password change, agreements, the white-label settings fetch itself, reading goals, the enabled-algorithm list, and device linking.
 
 ```kotlin
 class SB_OfflineModeException : Exception("Unavailable in offline mode")
@@ -2498,12 +2545,12 @@ Read it as a worked example of the request, the response, and what the app does 
 
 ## 7. Domain types (`SB_*`)
 
-~276 public `SB_*` types the facade returns/accepts. Grouped index:
+~273 public `SB_*` types the facade returns/accepts. Grouped index:
 
 - **User / auth** — `SB_UserProfile`, `SB_UserDemographics`, `SB_UserAppSettings`, `SB_Session`,
   `SB_SDKCredentials`,
   `SB_RegisterUserOutcome` (+`SB_ServiceErrorCode`), `SB_ChangePasswordOutcome`,
-  `SB_EmailAvailabilityOutcome`, `SB_UpdateUserProfileOutcome`, `SB_RequestPasswordResetOutcome`,
+  `SB_EmailAvailabilityOutcome`, `SB_UpdateUserProfileOutcome`,
   `SB_AgreementCheck`, `SB_Gender`, `SB_UserProfileUpdate`,
   `SB_ValidateAccountRequirementsRequest`, `SB_ValidateAccountRequirementsResult`,
   `SB_OrganizationMembership`, `SB_OrganizationMemberStatus`, `SB_OrgMembership`.
@@ -2528,7 +2575,7 @@ Read it as a worked example of the request, the response, and what the app does 
   surfaced on `SB_SleepAccounting`, which *does* render a calibrating state. It carries **no
   `message`**: the server sends a pre-rendered sentence for this phase, but the SDK drops it so the
   copy — and its localization — stays the host app's to own, built from the two day counts.
-- **Activity / workout / steps** — `SB_TrainedActivity`, `SB_ActivityRecordingList`,
+- **Activity / workout / steps** — `SB_TrainedActivity` *(deprecated — SB-3167)*, `SB_ActivityRecordingList`,
   `SB_ActivitySummary`, `SB_WorkoutDetail`, `SB_WorkoutTimelineResult`, `SB_WorkoutSummaryMetric`,
   `SB_ModifyAction`, `SB_ModifyOutcome`, `SB_ExerciseZones`, `SB_StepsTrending`,
   `SB_StepMetric`, `SB_StepMetricType`, `SB_ActivityDetail`, `SB_ActivityScore`,
@@ -2537,7 +2584,7 @@ Read it as a worked example of the request, the response, and what the app does 
 - **Biometrics / metrics** — one shared daily family
   `SB_BiometricDailyTrending`(+`SB_BiometricDailyGraph`, `SB_BiometricPoint`, `SB_BiometricValueType`)
   for HR / HRV / RR / SpO2 (§5.10), plus the per-metric range graph & trending families
-  (`SB_HRRange*`, `SB_HRVRange*`, `SB_SpO2Range*`, `SB_RRRange*`); `SB_ImprovementRating`;
+  (`SB_HRRange*`, `SB_HRVRange*`, `SB_RRRange*`); `SB_ImprovementRating`;
   live per-sample stream payloads `SB_HeartRateSample` /
   `SB_HrvSample` / `SB_RespiratoryRateSample` / `SB_SnrSample` / `SB_BbiSample` / `SB_PpgSample` /
   `SB_EcgSample` (§3.2); `SB_LiveMetric`; `SB_HRMData`(+`SB_HRMCategory`); `SB_TimeValuePoint`, `SB_DateValuePoint`,
